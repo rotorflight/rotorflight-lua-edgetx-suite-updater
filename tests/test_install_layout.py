@@ -176,5 +176,56 @@ class RemovePreviousCodeTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(kept))
 
 
+class RemoveEntriesNotInTests(unittest.TestCase):
+    """A downgrade to a package without the background script or a widget leaves neither behind."""
+
+    NEWER = ("SCRIPTS/FUNCTIONS/rfsbg.lua", "WIDGETS/rfsuite/main.lua", "WIDGETS/rfsuitesvc/main.lua",
+             "WIDGETS/rfsuitesvc/app.luac", "TEMPLATES/5.Rotorflight/Rotorflight.lua",
+             "TEMPLATES/5.Rotorflight/Rotorflight.luac", "TEMPLATES/5.Rotorflight/Rotorflight.txt",
+             "TEMPLATES/5.Rotorflight/Rotorflight.yml", "TEMPLATES/5.Rotorflight/about.txt")
+    UNRELATED = ("SCRIPTS/FUNCTIONS/mine.lua", "WIDGETS/Mine/main.lua", "TEMPLATES/1.Personal/mine.yml",
+                 "SOUNDS/rf/en/stat/x.wav")
+
+    def card_after(self, staged_files):
+        with tempfile.TemporaryDirectory() as card, tempfile.TemporaryDirectory() as stage:
+            for rel in self.NEWER + self.UNRELATED:
+                write(card, rel)
+            for rel in staged_files:
+                write(stage, rel)
+            updater.remove_entries_not_in(card, stage)
+            return sorted(os.path.relpath(os.path.join(dp, f), card).replace(os.sep, "/")
+                          for dp, _dn, fn in os.walk(card) for f in fn), os.path.isdir(
+                              os.path.join(card, "TEMPLATES", "5.Rotorflight"))
+
+    def test_an_older_package_without_them_removes_them_and_keeps_the_pilots_files(self):
+        left, template_folder = self.card_after(["SCRIPTS/TOOLS/rfsuite.lua", "WIDGETS/rfsuite/main.lua"])
+        self.assertEqual(left, sorted(self.UNRELATED + ("WIDGETS/rfsuite/main.lua",)))
+        self.assertFalse(template_folder)
+
+    def test_a_package_that_carries_them_keeps_them_for_the_copy_to_overwrite(self):
+        staged = [rel for rel in self.NEWER if not rel.endswith(".luac")]
+        left, template_folder = self.card_after(staged)
+        expected = [rel for rel in self.NEWER if rel != "TEMPLATES/5.Rotorflight/Rotorflight.luac"]
+        self.assertEqual(left, sorted(tuple(expected) + self.UNRELATED))
+        self.assertTrue(template_folder)
+
+    def test_a_card_without_the_suite_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as card, tempfile.TemporaryDirectory() as stage:
+            for rel in self.UNRELATED:
+                write(card, rel)
+            updater.remove_entries_not_in(card, stage)
+            left = sorted(os.path.relpath(os.path.join(dp, f), card).replace(os.sep, "/")
+                          for dp, _dn, fn in os.walk(card) for f in fn)
+            self.assertEqual(left, sorted(self.UNRELATED))
+
+    def test_a_folder_named_like_a_suite_file_is_not_removed(self):
+        with tempfile.TemporaryDirectory() as card, tempfile.TemporaryDirectory() as stage:
+            write(card, "TEMPLATES/5.Rotorflight/about.txt/mine.yml")
+            write(card, "SCRIPTS/FUNCTIONS/rfsbg.lua/mine.lua")
+            updater.remove_entries_not_in(card, stage)
+            self.assertTrue(os.path.isfile(os.path.join(card, "TEMPLATES", "5.Rotorflight", "about.txt", "mine.yml")))
+            self.assertTrue(os.path.isfile(os.path.join(card, "SCRIPTS", "FUNCTIONS", "rfsbg.lua", "mine.lua")))
+
+
 if __name__ == "__main__":
     unittest.main()

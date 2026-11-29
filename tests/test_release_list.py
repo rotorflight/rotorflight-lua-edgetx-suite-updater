@@ -42,8 +42,15 @@ def branch(name):
     return {"tag_name": f"Branch: {name}", "prerelease": True, "is_branch": True, "branch_name": name}
 
 
-def release(tag, prerelease, published_at=None):
-    return {"tag_name": f"Release: {tag}", "prerelease": prerelease, "is_branch": False, "published_at": published_at}
+def zips(version):
+    return [{"name": f"rfsuite-radio-install-v{version}_{lang}.zip"} for lang in ("de", "en")]
+
+
+def release(tag, prerelease, published_at=None, assets=None):
+    if assets is None:
+        assets = zips(tag.rsplit("/", 1)[-1])
+    return {"tag_name": f"Release: {tag}", "prerelease": prerelease, "is_branch": False,
+            "published_at": published_at, "assets": assets}
 
 
 class Host:
@@ -108,6 +115,29 @@ class ReleaseListTests(unittest.TestCase):
     def test_only_branches_still_selects_one(self):
         host = fill([branch("master")])
         self.assertEqual(host.release_combo.selected(), "Branch: master")
+
+    def test_a_newer_release_without_a_zip_is_not_the_default(self):
+        newest = release("snapshot/0.4.0", True, "2026-11-28T10:00:00Z", assets=[])
+        host = fill([newest] + FETCHED)
+        self.assertEqual(host.release_combo.selected(), "Release: snapshot/0.3.0")
+
+    def test_a_release_without_a_zip_stays_in_the_list(self):
+        newest = release("snapshot/0.4.0", True, "2026-11-28T10:00:00Z", assets=[{"name": "notes.txt"}])
+        host = fill([newest] + FETCHED)
+        self.assertEqual(host.release_combo["values"][:2], ["Release: snapshot/0.4.0", "Release: snapshot/0.3.0"])
+
+    def test_without_any_installable_release_the_newest_release_stays_the_default(self):
+        bare = [release("snapshot/0.3.0", True, "2026-11-20T08:51:37Z", assets=[]),
+                release("snapshot/0.2.1", True, "2026-10-27T18:08:35Z", assets=[])]
+        host = fill([branch("master")] + bare)
+        self.assertEqual(host.release_combo.selected(), "Release: snapshot/0.3.0")
+
+    def test_the_install_takes_the_zip_the_default_was_chosen_for(self):
+        rel = release("snapshot/0.3.0", True)
+        self.assertEqual(updater.release_install_asset(rel, "de")["name"], "rfsuite-radio-install-v0.3.0_de.zip")
+        self.assertEqual(updater.release_install_asset(rel, "en")["name"], "rfsuite-radio-install-v0.3.0_en.zip")
+        self.assertEqual(updater.release_install_asset(rel, "fr")["name"], "rfsuite-radio-install-v0.3.0_de.zip")
+        self.assertIsNone(updater.release_install_asset(release("x", True, assets=[{"name": "notes.txt"}])))
 
     def test_an_empty_list_selects_nothing(self):
         host = fill(FETCHED, include_prereleases=False)

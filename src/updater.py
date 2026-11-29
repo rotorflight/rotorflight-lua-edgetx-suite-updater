@@ -126,14 +126,40 @@ def announced_languages(src_core: str) -> set:
     return set(re.findall(r'if\s+text\s*==\s*"([a-z]+)"\s+then\s+return\s+"\1"\s+end', m.group(1))) if m else set()
 
 
+SOUND_CATEGORIES = ("adj", "app", "evt", "stat", "gov", "inflight")
+
+
+def sound_pack_source(src_audio: str, lang: str) -> str:
+    """The folder a language's sound pack is staged from: its `default` folder where there is one, else the
+    language folder itself, as the suite's packager reads it (bin/package/build_package.py, copy_audio_pack)."""
+    pack = os.path.join(src_audio, lang, "default")
+    return pack if os.path.isdir(pack) else os.path.join(src_audio, lang)
+
+
+def sound_pack_has_files(src_audio: str, lang: str) -> bool:
+    """Whether staging a language's sound pack copies at least one file.
+
+    Only the categories in SOUND_CATEGORIES are staged, so a pack holding nothing but a README, or an empty
+    `default` folder beside a filled language folder, stages nothing. The suite's packager self-test
+    refuses an archive whose pack holds no file (sound_pack_problems).
+    """
+    pack = sound_pack_source(src_audio, lang)
+    for sub in SOUND_CATEGORIES:
+        for _, _, files in os.walk(os.path.join(pack, sub)):
+            if files:
+                return True
+    return False
+
+
 def missing_sound_pack(src_core: str, src_audio: str, lang: str) -> Optional[str]:
     """The language a `lang` install of a tree would announce in, when the tree has no sound pack for it.
 
     The baked language is both the one the suite announces in and the package language its audio lookup
     falls back to: the chosen language where the tree recognises it, English otherwise. Without that
     pack another one staged in its place is never played. The suite's packager self-test refuses such a
-    tree, and an install refuses it too rather than leave the suite silent. None when the pack is there,
-    when nothing is baked (no translation for `lang`), or when the recognised languages cannot be read.
+    tree, and an install refuses it too rather than leave the suite silent. A pack whose staged categories
+    hold no file counts as missing, as in that self-test. None when the pack is there, when nothing is
+    baked (no translation for `lang`), or when the recognised languages cannot be read.
     """
     if not os.path.isdir(src_audio) or not os.path.isfile(os.path.join(src_core, "i18n", f"{lang}.lua")):
         return None
@@ -141,7 +167,7 @@ def missing_sound_pack(src_core: str, src_audio: str, lang: str) -> Optional[str
     if not announced:
         return None
     effective = lang if lang in announced else "en"
-    return None if os.path.isdir(os.path.join(src_audio, effective)) else effective
+    return None if sound_pack_has_files(src_audio, effective) else effective
 
 
 def sound_packs_to_stage(src_core: str, src_audio: str, lang: str) -> list:
@@ -1053,7 +1079,7 @@ class RFSuiteUpdaterApp:
         if missing:
             announced = announced_languages(src_core)
             packs = sorted(d for d in os.listdir(src_audio)
-                           if os.path.isdir(os.path.join(src_audio, d)) and d in announced)
+                           if d in announced and sound_pack_has_files(src_audio, d))
             where = (f"announces in '{lang}'" if missing == lang
                      else f"announces in '{missing}' when installed in '{lang}'")
             raise RuntimeError(f"This branch {where} but has no '{missing}' sound pack, so its "
@@ -1133,11 +1159,9 @@ class RFSuiteUpdaterApp:
                 pack_langs = ["en", "de"]
             self.log(f"Staging sound pack(s): {', '.join(pack_langs)}")
             for pack_lang in pack_langs:
-                p_src = os.path.join(src_audio, pack_lang, "default")
-                if not os.path.isdir(p_src):
-                    p_src = os.path.join(src_audio, pack_lang)
+                p_src = sound_pack_source(src_audio, pack_lang)
                 if os.path.isdir(p_src):
-                    for sub in ["adj", "app", "evt", "stat", "gov", "inflight"]:
+                    for sub in SOUND_CATEGORIES:
                         s_sub = os.path.join(p_src, sub)
                         if os.path.isdir(s_sub):
                             shutil.copytree(s_sub, os.path.join(staging_sounds, pack_lang, sub), dirs_exist_ok=True)

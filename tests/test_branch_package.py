@@ -125,7 +125,7 @@ return M
 class SoundPackTests(unittest.TestCase):
     """One pack per archive where the tree falls back to the package's pack, both packs otherwise."""
 
-    def stage(self, lang, fallback, drop_pack=None, extra_pack=None, drop_translation=None):
+    def stage(self, lang, fallback, drop_pack=None, extra_pack=None, drop_translation=None, pack_files=None):
         repo = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, repo, True)
         source_tree(repo)
@@ -137,6 +137,15 @@ class SoundPackTests(unittest.TestCase):
             write(repo, f"src/rfsuite/audio/{extra_pack}/default/evt/a.wav")
         if drop_pack:
             shutil.rmtree(os.path.join(repo, "src", "rfsuite", "audio", drop_pack))
+        if pack_files:
+            # Replace one pack with exactly these files (paths below the language folder).
+            pack, files = pack_files
+            shutil.rmtree(os.path.join(repo, "src", "rfsuite", "audio", pack))
+            for rel in files:
+                if rel.endswith("/"):
+                    os.makedirs(os.path.join(repo, "src", "rfsuite", "audio", pack, *rel.strip("/").split("/")))
+                else:
+                    write(repo, f"src/rfsuite/audio/{pack}/{rel}")
         if fallback:
             write(repo, "src/rfsuite/lib/system_locale.lua", PACKAGE_LANGUAGE)
         out = tempfile.mkdtemp()
@@ -185,6 +194,34 @@ class SoundPackTests(unittest.TestCase):
     def test_the_same_tree_installs_in_english(self):
         self.assertEqual(self.stage("en", fallback=True, drop_pack="de"), ["en"])
         self.assertEqual(self.fallback_of_staged_tree(), "en")
+
+    def test_a_pack_that_stages_no_file_is_refused(self):
+        hollow = (
+            ("de", ["default/README.txt"]),                        # only a README in default
+            ("de", ["README.txt"]),                                # only a README, no default
+            ("de", ["default/evt/"]),                              # a category folder without a file
+            ("de", ["default/", "evt/a.wav"]),                     # an empty default hides the filled folder
+            ("en", ["default/notes/a.wav"]),                       # a file outside the staged categories
+        )
+        for pack, files in hollow:
+            with self.subTest(pack=pack, files=files):
+                with self.assertRaises(RuntimeError) as refused:
+                    self.stage(pack, fallback=True, pack_files=(pack, files))
+                self.assertIn(f"no '{pack}' sound pack", str(refused.exception))
+                self.assertEqual(os.listdir(self.out), [])
+
+    def test_the_offered_packs_are_the_ones_that_stage_files(self):
+        with self.assertRaises(RuntimeError) as refused:
+            self.stage("fr", fallback=True, pack_files=("en", ["default/README.txt"]))
+        self.assertIn("a sound pack for (de)", str(refused.exception))
+
+    def test_a_filled_pack_installs_in_either_layout(self):
+        for files in (["default/evt/a.wav"], ["evt/a.wav"], ["default/inflight/deep/a.wav"]):
+            with self.subTest(files=files):
+                self.assertEqual(self.stage("de", fallback=True, pack_files=("de", files)), ["de"])
+                sounds = os.path.join(self.out, "SOUNDS", "rf", "de")
+                staged = [f for _, _, fs in os.walk(sounds) for f in fs]
+                self.assertEqual(staged, ["a.wav"])
 
     def test_the_announced_languages_are_read_from_normalize_language(self):
         with tempfile.TemporaryDirectory() as core:

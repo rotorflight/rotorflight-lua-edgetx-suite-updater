@@ -114,7 +114,7 @@ def release_install_asset(release: Dict, language: Optional[str] = None) -> Opti
     if language:
         for asset in assets:
             name = asset.get("name", "")
-            if f"_{language}.zip" in name or f"-{language}.zip" in name:
+            if name.endswith((f"_{language}.zip", f"-{language}.zip")):
                 return asset
     for asset in assets:
         if asset.get("name", "").endswith(".zip"):

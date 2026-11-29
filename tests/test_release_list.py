@@ -139,6 +139,11 @@ class ReleaseListTests(unittest.TestCase):
         self.assertEqual(updater.release_install_asset(rel, "fr")["name"], "rfsuite-radio-install-v0.3.0_de.zip")
         self.assertIsNone(updater.release_install_asset(release("x", True, assets=[{"name": "notes.txt"}])))
 
+    def test_a_checksum_beside_the_zip_is_not_taken_for_it(self):
+        rel = release("snapshot/0.3.0", True, assets=[{"name": "rfsuite-radio-install-v0.3.0_de.zip.sha256"},
+                                                      {"name": "rfsuite-radio-install-v0.3.0_de.zip"}])
+        self.assertEqual(updater.release_install_asset(rel, "de")["name"], "rfsuite-radio-install-v0.3.0_de.zip")
+
     def test_an_empty_list_selects_nothing(self):
         host = fill(FETCHED, include_prereleases=False)
         self.assertEqual(host.release_combo["values"], [])

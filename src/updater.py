@@ -44,6 +44,24 @@ ENTRY_BYTECODE = (
     ("WIDGETS", "rfsuitesvc", "main.luac"),
 )
 
+# What the suite's packages put on the card outside its code and data folders, in every version so
+# far. A package that does not carry one of these leaves the copy of an earlier install behind, and
+# such a copy loads code from a folder the install has just removed. Pilots' own scripts, widgets and
+# templates sit beside these under other names. The radio writes only bytecode into the widget folders,
+# so those two are removed whole; everything else is removed file by file.
+SUITE_FOLDERS = (
+    ("WIDGETS", "rfsuite"),
+    ("WIDGETS", "rfsuitesvc"),
+)
+SUITE_FILES = (
+    ("SCRIPTS", "FUNCTIONS", "rfsbg.lua"),
+    ("TEMPLATES", "5.Rotorflight", "Rotorflight.lua"),
+    ("TEMPLATES", "5.Rotorflight", "Rotorflight.luac"),
+    ("TEMPLATES", "5.Rotorflight", "Rotorflight.txt"),
+    ("TEMPLATES", "5.Rotorflight", "Rotorflight.yml"),
+    ("TEMPLATES", "5.Rotorflight", "about.txt"),
+)
+
 
 def source_tree_layout(src_core: str) -> tuple:
     """(code folder, data folder) a source tree expects on the card, read from its lib/paths.lua.
@@ -158,6 +176,28 @@ def remove_previous_code(target_root: str, log=lambda _message: None) -> None:
         if os.path.isfile(bytecode):
             log(f"Removing old bytecode {'/'.join(parts)}...")
             os.remove(bytecode)
+
+
+def remove_entries_not_in(target_root: str, stage_dir: str, log=lambda _message: None) -> None:
+    """Removes each of the suite's entries outside its code folder that the staged package does not carry.
+
+    An entry the package carries is overwritten by the copy that follows. A template folder left empty
+    is removed with its last file. Runs before the code folder is removed, so a failure here leaves the
+    installed suite able to run.
+    """
+    for parts in SUITE_FOLDERS + SUITE_FILES:
+        if os.path.exists(os.path.join(stage_dir, *parts)):
+            continue
+        entry = os.path.join(target_root, *parts)
+        if parts in SUITE_FOLDERS and os.path.isdir(entry):
+            log(f"Removing {'/'.join(parts)}, which this package does not carry...")
+            shutil.rmtree(entry)
+        elif parts in SUITE_FILES and os.path.isfile(entry):
+            log(f"Removing {'/'.join(parts)}, which this package does not carry...")
+            os.remove(entry)
+    templates = os.path.join(target_root, "TEMPLATES", "5.Rotorflight")
+    if os.path.isdir(templates) and not os.listdir(templates):
+        os.rmdir(templates)
 
 
 def drop_packaged_data(stage_dir: str, log=lambda _message: None) -> None:
@@ -931,6 +971,7 @@ class RFSuiteUpdaterApp:
             self.set_status("Deploying files to radio SD card...")
             # First, so that a failure here stops the install before anything on the card is touched.
             drop_packaged_data(stage_out_dir, self.log)
+            remove_entries_not_in(target_root, stage_out_dir, self.log)
             remove_previous_code(target_root, self.log)
 
             # Step 6: Copy new files to target

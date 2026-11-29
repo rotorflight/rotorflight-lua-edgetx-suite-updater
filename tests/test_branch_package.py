@@ -175,6 +175,13 @@ class SoundPackTests(unittest.TestCase):
         self.assertIn("a sound pack for (en)", str(refused.exception))
         self.assertEqual(os.listdir(self.out), [])
 
+    def test_a_language_announced_in_english_without_the_english_pack_is_refused(self):
+        with self.assertRaises(RuntimeError) as refused:
+            self.stage("fr", fallback=True, drop_pack="en", extra_pack="fr")
+        self.assertIn("announces in 'en' when installed in 'fr'", str(refused.exception))
+        self.assertIn("a sound pack for (de)", str(refused.exception))
+        self.assertEqual(os.listdir(self.out), [])
+
     def test_the_same_tree_installs_in_english(self):
         self.assertEqual(self.stage("en", fallback=True, drop_pack="de"), ["en"])
         self.assertEqual(self.fallback_of_staged_tree(), "en")

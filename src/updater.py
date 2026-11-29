@@ -126,15 +126,22 @@ def announced_languages(src_core: str) -> set:
     return set(re.findall(r'if\s+text\s*==\s*"([a-z]+)"\s+then\s+return\s+"\1"\s+end', m.group(1))) if m else set()
 
 
-def missing_sound_pack(src_core: str, src_audio: str, lang: str) -> bool:
-    """True when a tree would announce in `lang` but has no sound pack for it.
+def missing_sound_pack(src_core: str, src_audio: str, lang: str) -> Optional[str]:
+    """The language a `lang` install of a tree would announce in, when the tree has no sound pack for it.
 
     The baked language is both the one the suite announces in and the package language its audio lookup
-    falls back to, so an English pack staged in its place is never played. The suite's packager
-    self-test refuses such a tree, and an install refuses it too rather than leave the suite silent.
+    falls back to: the chosen language where the tree recognises it, English otherwise. Without that
+    pack another one staged in its place is never played. The suite's packager self-test refuses such a
+    tree, and an install refuses it too rather than leave the suite silent. None when the pack is there,
+    when nothing is baked (no translation for `lang`), or when the recognised languages cannot be read.
     """
-    return (os.path.isdir(src_audio) and lang in announced_languages(src_core)
-            and not os.path.isdir(os.path.join(src_audio, lang)))
+    if not os.path.isdir(src_audio) or not os.path.isfile(os.path.join(src_core, "i18n", f"{lang}.lua")):
+        return None
+    announced = announced_languages(src_core)
+    if not announced:
+        return None
+    effective = lang if lang in announced else "en"
+    return None if os.path.isdir(os.path.join(src_audio, effective)) else effective
 
 
 def sound_packs_to_stage(src_core: str, src_audio: str, lang: str) -> list:
@@ -1042,9 +1049,14 @@ class RFSuiteUpdaterApp:
         src_user = os.path.join(src_root, "rfsuite.user")
         src_audio = os.path.join(src_core, "audio")
 
-        if missing_sound_pack(src_core, src_audio, lang):
-            packs = sorted(d for d in os.listdir(src_audio) if os.path.isdir(os.path.join(src_audio, d)))
-            raise RuntimeError(f"This branch announces in '{lang}' but has no '{lang}' sound pack, so its "
+        missing = missing_sound_pack(src_core, src_audio, lang)
+        if missing:
+            announced = announced_languages(src_core)
+            packs = sorted(d for d in os.listdir(src_audio)
+                           if os.path.isdir(os.path.join(src_audio, d)) and d in announced)
+            where = (f"announces in '{lang}'" if missing == lang
+                     else f"announces in '{missing}' when installed in '{lang}'")
+            raise RuntimeError(f"This branch {where} but has no '{missing}' sound pack, so its "
                                f"announcements would be silent. Install it in a language it has a sound pack "
                                f"for ({', '.join(packs) or 'none'}), or choose a release.")
 

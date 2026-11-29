@@ -125,13 +125,16 @@ return M
 class SoundPackTests(unittest.TestCase):
     """One pack per archive where the tree falls back to the package's pack, both packs otherwise."""
 
-    def stage(self, lang, fallback, drop_pack=None):
+    def stage(self, lang, fallback, drop_pack=None, extra_pack=None, drop_translation=None):
         repo = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, repo, True)
         source_tree(repo)
         for translation in ("de", "fr"):
-            shutil.copy2(os.path.join(repo, "src", "rfsuite", "i18n", "en.lua"),
-                         os.path.join(repo, "src", "rfsuite", "i18n", f"{translation}.lua"))
+            if translation != drop_translation:
+                shutil.copy2(os.path.join(repo, "src", "rfsuite", "i18n", "en.lua"),
+                             os.path.join(repo, "src", "rfsuite", "i18n", f"{translation}.lua"))
+        if extra_pack:
+            write(repo, f"src/rfsuite/audio/{extra_pack}/default/evt/a.wav")
         if drop_pack:
             shutil.rmtree(os.path.join(repo, "src", "rfsuite", "audio", drop_pack))
         if fallback:
@@ -154,6 +157,16 @@ class SoundPackTests(unittest.TestCase):
         for lang in ("en", "de", "fr"):
             staged = self.stage(lang, fallback=True)
             self.assertEqual(staged, [self.fallback_of_staged_tree()], lang)
+        # A pack for a language the tree does not recognise is not the one it announces in.
+        staged = self.stage("fr", fallback=True, extra_pack="fr")
+        self.assertEqual(staged, [self.fallback_of_staged_tree()], "fr with its own pack")
+        self.assertEqual(staged, ["en"])
+
+    def test_without_the_chosen_translation_both_packs_are_staged(self):
+        staged = self.stage("de", fallback=True, drop_translation="de")
+        self.assertEqual(staged, ["de", "en"])
+        text = read(self.out, "SCRIPTS/RFSUITE/core/lib/system_locale.lua")
+        self.assertIn('local BAKED = "@i18n_language@"', text)
 
     def test_a_language_the_tree_announces_in_without_its_pack_is_refused(self):
         with self.assertRaises(RuntimeError) as refused:

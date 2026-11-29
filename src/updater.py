@@ -142,7 +142,7 @@ def sound_packs_to_stage(src_core: str, src_audio: str, lang: str) -> list:
 
     A tree whose lib/system_locale.lua has packageLanguage() plays an announcement the chosen
     language's pack lacks from the package's own pack, so its packager stages that one pack: the
-    locale's own, or English where the tree has none for it. An older tree has no such fallback
+    pack of the language the package announces in. An older tree has no such fallback
     (a pilot who chose the other language would hear nothing), so it gets both packs as before.
     """
     try:
@@ -158,6 +158,12 @@ def sound_packs_to_stage(src_core: str, src_audio: str, lang: str) -> list:
                         content, re.MULTILINE)
     if not defined:
         return ["en", "de"]
+    # The pack the package announces in, as the packager self-test expects it: a language the tree
+    # recognises announces in itself, any other in English. Where the recognised languages cannot be
+    # read, the pack is chosen by its folder alone, as before.
+    announced = announced_languages(src_core)
+    if announced:
+        return [lang if lang in announced else "en"]
     return [lang if os.path.isdir(os.path.join(src_audio, lang)) else "en"]
 
 
@@ -1109,6 +1115,10 @@ class RFSuiteUpdaterApp:
         # Copy sounds
         if os.path.isdir(src_audio):
             pack_langs = sound_packs_to_stage(src_core, src_audio, lang)
+            if not os.path.isfile(os.path.join(src_core, "i18n", f"{lang}.lua")):
+                # Without the chosen translation nothing is baked below, so the suite runs as it does
+                # from source, with no package language to fall back to: it gets both packs.
+                pack_langs = ["en", "de"]
             self.log(f"Staging sound pack(s): {', '.join(pack_langs)}")
             for pack_lang in pack_langs:
                 p_src = os.path.join(src_audio, pack_lang, "default")

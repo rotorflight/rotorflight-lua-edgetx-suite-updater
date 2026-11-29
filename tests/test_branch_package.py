@@ -6,6 +6,7 @@ Run from the repository root: python -m unittest discover -s tests
 
 import importlib.util
 import os
+import re
 import shutil
 import tempfile
 import unittest
@@ -104,9 +105,18 @@ class BranchPackageTests(unittest.TestCase):
         self.assertNotEqual(first.split("-")[0], other.split("-")[0])
 
 
+# The shape of the suite's lib/system_locale.lua: the languages it announces in, the language the
+# package was baked for, and the package language the audio lookup falls back to.
 PACKAGE_LANGUAGE = """local M = {}
+local function normalizeLanguage(value)
+  local text = string.lower(tostring(value or ""))
+  if text == "de" then return "de" end
+  if text == "en" then return "en" end
+  return nil
+end
+local BAKED = "@i18n_language@"
 function M.packageLanguage()
-  return "en"
+  return normalizeLanguage(BAKED) or "en"
 end
 return M
 """
@@ -115,17 +125,58 @@ return M
 class SoundPackTests(unittest.TestCase):
     """One pack per archive where the tree falls back to the package's pack, both packs otherwise."""
 
-    def stage(self, lang, fallback):
+    def stage(self, lang, fallback, drop_pack=None):
         repo = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, repo, True)
         source_tree(repo)
+        for translation in ("de", "fr"):
+            shutil.copy2(os.path.join(repo, "src", "rfsuite", "i18n", "en.lua"),
+                         os.path.join(repo, "src", "rfsuite", "i18n", f"{translation}.lua"))
+        if drop_pack:
+            shutil.rmtree(os.path.join(repo, "src", "rfsuite", "audio", drop_pack))
         if fallback:
             write(repo, "src/rfsuite/lib/system_locale.lua", PACKAGE_LANGUAGE)
         out = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, out, True)
+        self.out = out
         Host()._package_source_tree(repo, out, lang)
         sounds = os.path.join(out, "SOUNDS", "rf")
         return sorted(d for d in os.listdir(sounds) if os.path.isdir(os.path.join(sounds, d)))
+
+    def fallback_of_staged_tree(self):
+        """The package language the staged system_locale.lua falls back to, read off the staged file."""
+        text = read(self.out, "SCRIPTS/RFSUITE/core/lib/system_locale.lua")
+        baked = re.search(r'local BAKED = "([^"]*)"', text).group(1)
+        announced = set(re.findall(r'if text == "([a-z]+)" then return', text))
+        return baked if baked in announced else "en"
+
+    def test_the_staged_pack_is_the_one_the_staged_tree_falls_back_to(self):
+        for lang in ("en", "de", "fr"):
+            staged = self.stage(lang, fallback=True)
+            self.assertEqual(staged, [self.fallback_of_staged_tree()], lang)
+
+    def test_a_language_the_tree_announces_in_without_its_pack_is_refused(self):
+        with self.assertRaises(RuntimeError) as refused:
+            self.stage("de", fallback=True, drop_pack="de")
+        self.assertIn("no 'de' sound pack", str(refused.exception))
+        self.assertIn("a sound pack for (en)", str(refused.exception))
+        self.assertEqual(os.listdir(self.out), [])
+
+    def test_the_same_tree_installs_in_english(self):
+        self.assertEqual(self.stage("en", fallback=True, drop_pack="de"), ["en"])
+        self.assertEqual(self.fallback_of_staged_tree(), "en")
+
+    def test_the_announced_languages_are_read_from_normalize_language(self):
+        with tempfile.TemporaryDirectory() as core:
+            write(core, "lib/system_locale.lua", PACKAGE_LANGUAGE)
+            self.assertEqual(updater.announced_languages(core), {"de", "en"})
+            spread = PACKAGE_LANGUAGE.replace('if text == "de" then return "de" end',
+                                              'if text == "de" then\n    return "de"\n  end')
+            self.assertNotEqual(spread, PACKAGE_LANGUAGE)
+            write(core, "lib/system_locale.lua", spread)
+            self.assertEqual(updater.announced_languages(core), {"de", "en"})
+            write(core, "lib/system_locale.lua", PACKAGE_LANGUAGE.replace("normalizeLanguage", "normalise"))
+            self.assertEqual(updater.announced_languages(core), set())
 
     def test_a_tree_with_the_fallback_stages_the_chosen_language_only(self):
         self.assertEqual(self.stage("de", fallback=True), ["de"])

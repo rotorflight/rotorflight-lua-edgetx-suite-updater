@@ -110,6 +110,33 @@ def read_suite_version(src_core: str) -> str:
     return "0.1.0"
 
 
+def announced_languages(src_core: str) -> set:
+    """The languages a source tree's lib/system_locale.lua recognises (`normalizeLanguage`).
+
+    Read as the suite's packager reads them (bin/package/build_package.py, runtime_languages), with any
+    spacing or line breaks inside each check. A package baked for one of these announces in it unless
+    the pilot picks another language.
+    """
+    try:
+        with open(os.path.join(src_core, "lib", "system_locale.lua"), "r", encoding="utf-8", errors="ignore") as f:
+            content = f.read()
+    except OSError:
+        return set()
+    m = re.search(r"local function normalizeLanguage\(value\)(.*?)\nend", content, re.S)
+    return set(re.findall(r'if\s+text\s*==\s*"([a-z]+)"\s+then\s+return\s+"\1"\s+end', m.group(1))) if m else set()
+
+
+def missing_sound_pack(src_core: str, src_audio: str, lang: str) -> bool:
+    """True when a tree would announce in `lang` but has no sound pack for it.
+
+    The baked language is both the one the suite announces in and the package language its audio lookup
+    falls back to, so an English pack staged in its place is never played. The suite's packager
+    self-test refuses such a tree, and an install refuses it too rather than leave the suite silent.
+    """
+    return (os.path.isdir(src_audio) and lang in announced_languages(src_core)
+            and not os.path.isdir(os.path.join(src_audio, lang)))
+
+
 def sound_packs_to_stage(src_core: str, src_audio: str, lang: str) -> list:
     """The sound packs a source tree's own packager puts into the archive for `lang`.
 
@@ -1008,6 +1035,12 @@ class RFSuiteUpdaterApp:
         src_templates = os.path.join(src_root, "templates")
         src_user = os.path.join(src_root, "rfsuite.user")
         src_audio = os.path.join(src_core, "audio")
+
+        if missing_sound_pack(src_core, src_audio, lang):
+            packs = sorted(d for d in os.listdir(src_audio) if os.path.isdir(os.path.join(src_audio, d)))
+            raise RuntimeError(f"This branch announces in '{lang}' but has no '{lang}' sound pack, so its "
+                               f"announcements would be silent. Install it in a language it has a sound pack "
+                               f"for ({', '.join(packs) or 'none'}), or choose a release.")
 
         code_folder, data_folder = source_tree_layout(src_core)
         staging_tools = os.path.join(stage_out, "SCRIPTS", "TOOLS")

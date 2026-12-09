@@ -247,9 +247,9 @@ def remove_previous_code(target_root: str, log=lambda _message: None) -> None:
 def remove_entries_not_in(target_root: str, stage_dir: str, log=lambda _message: None) -> None:
     """Removes each of the suite's entries outside its code folder that the staged package does not carry.
 
-    An entry the package carries is overwritten by the copy that follows. A template folder left empty
-    is removed with its last file. Runs before the code folder is removed, so a failure here leaves the
-    installed suite able to run.
+    An entry the package carries has just been overwritten by the copy. A template folder left empty
+    is removed with its last file. Runs after the package is on the card, so an install that fails
+    earlier leaves these entries where they were, and a failure here leaves the new package complete.
     """
     for parts in SUITE_FOLDERS + SUITE_FILES:
         if os.path.exists(os.path.join(stage_dir, *parts)):
@@ -1037,7 +1037,6 @@ class RFSuiteUpdaterApp:
             self.set_status("Deploying files to radio SD card...")
             # First, so that a failure here stops the install before anything on the card is touched.
             drop_packaged_data(stage_out_dir, self.log)
-            remove_entries_not_in(target_root, stage_out_dir, self.log)
             remove_previous_code(target_root, self.log)
 
             # Step 6: Copy new files to target
@@ -1050,6 +1049,9 @@ class RFSuiteUpdaterApp:
                 else:
                     os.makedirs(os.path.dirname(dst_item), exist_ok=True)
                     shutil.copy2(src_item, dst_item)
+
+            # Last, so that an install that fails earlier leaves the previous suite's scripts and widgets.
+            remove_entries_not_in(target_root, stage_out_dir, self.log)
 
             self.log("✅ Installation completed successfully!")
             self.set_status("Installation complete! ✅")

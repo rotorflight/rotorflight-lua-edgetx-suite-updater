@@ -7,7 +7,9 @@ import importlib.util
 import os
 import shutil
 import tempfile
+import types
 import unittest
+import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 UPDATER_PATH = os.path.join(HERE, "..", "src", "updater.py")
@@ -225,6 +227,87 @@ class RemoveEntriesNotInTests(unittest.TestCase):
             updater.remove_entries_not_in(card, stage)
             self.assertTrue(os.path.isfile(os.path.join(card, "TEMPLATES", "5.Rotorflight", "about.txt", "mine.yml")))
             self.assertTrue(os.path.isfile(os.path.join(card, "SCRIPTS", "FUNCTIONS", "rfsbg.lua", "mine.lua")))
+
+
+class InstallWorkerOrderTests(unittest.TestCase):
+    """A downgrade install that fails part way leaves the card no worse than an install without the cleanup."""
+
+    INSTALLED = ("SCRIPTS/TOOLS/rfsuite.lua", "SCRIPTS/RFSUITE/core/lib/version.lua",
+                 "SCRIPTS/RFSUITE/user/preferences.lua")
+    ENTRIES = ("SCRIPTS/FUNCTIONS/rfsbg.lua", "WIDGETS/rfsuitesvc/main.lua",
+               "TEMPLATES/5.Rotorflight/Rotorflight.lua", "TEMPLATES/5.Rotorflight/about.txt")
+    UNRELATED = ("SCRIPTS/FUNCTIONS/mine.lua", "WIDGETS/Mine/main.lua")
+    # An older package: no background script, no service widget, no template.
+    PACKAGE = ("SCRIPTS/TOOLS/rfsuite.lua", "SCRIPTS/RFSUITE/core/lib/version.lua",
+               "SCRIPTS/RFSUITE/core/old_only.lua", "WIDGETS/rfsuite/main.lua")
+
+    def install(self, fail_copy=False):
+        """Runs the real install worker on a card with a newer suite; returns (card files, log)."""
+        work = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, work, True)
+        card = os.path.join(work, "card")
+        for rel in self.INSTALLED + self.ENTRIES + self.UNRELATED:
+            write(card, rel, "installed")
+        package = os.path.join(work, "package.zip")
+        with zipfile.ZipFile(package, "w") as zf:
+            for rel in self.PACKAGE:
+                zf.writestr(rel, "package")
+
+        logs = []
+        host = types.SimpleNamespace(
+            log=logs.append,
+            set_status=lambda _text, is_error=False: None,
+            root=types.SimpleNamespace(after=lambda _ms, _fn=None: None),
+            progress_bar=types.SimpleNamespace(stop=lambda: None),
+            install_btn=types.SimpleNamespace(configure=lambda **_kwargs: None),
+        )
+        merge = types.MethodType(updater.RFSuiteUpdaterApp._merge_copy_tree, host)
+
+        def merge_or_fail(src, dst):
+            if fail_copy:
+                raise OSError("card removed")
+            merge(src, dst)
+
+        host._merge_copy_tree = merge_or_fail
+        updater.RFSuiteUpdaterApp._run_installer_worker(host, card, None, package, False, "en")
+        files = {os.path.relpath(os.path.join(dp, f), card).replace(os.sep, "/")
+                 for dp, _dn, fn in os.walk(card) for f in fn}
+        return files, logs
+
+    def replace(self, name, replacement):
+        real = getattr(updater, name)
+        setattr(updater, name, replacement)
+        self.addCleanup(setattr, updater, name, real)
+
+    @staticmethod
+    def refuse(*_args, **_kwargs):
+        raise OSError("in use")
+
+    def failed(self, logs):
+        return any("Error during installation" in line for line in logs)
+
+    def test_a_downgrade_that_succeeds_removes_the_entries_and_installs_the_package(self):
+        files, logs = self.install()
+        self.assertFalse(self.failed(logs), logs)
+        self.assertEqual(files & set(self.ENTRIES), set())
+        self.assertTrue(set(self.PACKAGE) | set(self.UNRELATED) <= files, files)
+
+    def test_a_core_that_cannot_be_removed_leaves_the_entries(self):
+        self.replace("remove_previous_code", self.refuse)
+        files, logs = self.install()
+        self.assertTrue(self.failed(logs), logs)
+        self.assertTrue(set(self.INSTALLED) | set(self.ENTRIES) | set(self.UNRELATED) <= files, files)
+
+    def test_a_copy_that_fails_leaves_the_entries(self):
+        files, logs = self.install(fail_copy=True)
+        self.assertTrue(self.failed(logs), logs)
+        self.assertTrue(set(self.ENTRIES) | set(self.UNRELATED) <= files, files)
+
+    def test_an_entry_that_cannot_be_removed_leaves_the_new_package_complete(self):
+        self.replace("remove_entries_not_in", self.refuse)
+        files, logs = self.install()
+        self.assertTrue(self.failed(logs), logs)
+        self.assertTrue(set(self.PACKAGE) | set(self.UNRELATED) <= files, files)
 
 
 if __name__ == "__main__":

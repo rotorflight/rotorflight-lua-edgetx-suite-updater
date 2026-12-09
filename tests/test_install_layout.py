@@ -240,6 +240,20 @@ class RemoveEntriesNotInTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(widget))
             self.assertTrue(os.path.isfile(about))
 
+    def test_an_entry_under_any_of_several_spellings_of_a_folder_is_kept(self):
+        # Only a case-sensitive staging file system can hold both; the copy merges them on the card.
+        # Both arrangements, so the result does not depend on the order the folders are listed in.
+        for with_widget, beside in (("widgets", "WIDGETS"), ("WIDGETS", "widgets")):
+            with self.subTest(widget_under=with_widget), tempfile.TemporaryDirectory() as card, \
+                    tempfile.TemporaryDirectory() as stage:
+                write(stage, f"{beside}/Other/main.lua")
+                write(stage, f"{with_widget}/rfsuite/main.lua")
+                if len(os.listdir(stage)) < 2:
+                    self.skipTest("the staging file system ignores case")
+                widget = write(card, "WIDGETS/rfsuite/main.lua")
+                updater.remove_entries_not_in(card, stage)
+                self.assertTrue(os.path.isfile(widget))
+
 
 class InstallWorkerOrderTests(unittest.TestCase):
     """A downgrade install that fails part way leaves the card no worse than an install without the cleanup."""

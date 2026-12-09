@@ -228,6 +228,18 @@ class RemoveEntriesNotInTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(card, "TEMPLATES", "5.Rotorflight", "about.txt", "mine.yml")))
             self.assertTrue(os.path.isfile(os.path.join(card, "SCRIPTS", "FUNCTIONS", "rfsbg.lua", "mine.lua")))
 
+    def test_an_entry_the_package_spells_in_another_case_is_kept(self):
+        # The copy has put the package's WIDGETS/RFSuite onto the card's WIDGETS/rfsuite (FAT ignores
+        # case); a staging folder on a case-sensitive file system must not make it look absent.
+        with tempfile.TemporaryDirectory() as card, tempfile.TemporaryDirectory() as stage:
+            widget = write(card, "WIDGETS/rfsuite/main.lua")
+            about = write(card, "TEMPLATES/5.Rotorflight/about.txt")
+            write(stage, "WIDGETS/RFSuite/main.lua")
+            write(stage, "templates/5.rotorflight/About.txt")
+            updater.remove_entries_not_in(card, stage)
+            self.assertTrue(os.path.isfile(widget))
+            self.assertTrue(os.path.isfile(about))
+
 
 class InstallWorkerOrderTests(unittest.TestCase):
     """A downgrade install that fails part way leaves the card no worse than an install without the cleanup."""

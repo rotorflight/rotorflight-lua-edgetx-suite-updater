@@ -244,6 +244,25 @@ def remove_previous_code(target_root: str, log=lambda _message: None) -> None:
             os.remove(bytecode)
 
 
+def carries_entry(stage_dir: str, parts: tuple) -> bool:
+    """Whether the staged package has this entry under any letter case.
+
+    The card's FAT file system ignores case, so a package entry spelled differently has been copied
+    onto the card's entry of that name; the staging folder may sit on a file system that does not.
+    """
+    folder = stage_dir
+    for part in parts:
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return False
+        match = next((name for name in names if name.lower() == part.lower()), None)
+        if match is None:
+            return False
+        folder = os.path.join(folder, match)
+    return True
+
+
 def remove_entries_not_in(target_root: str, stage_dir: str, log=lambda _message: None) -> None:
     """Removes each of the suite's entries outside its code folder that the staged package does not carry.
 
@@ -252,7 +271,7 @@ def remove_entries_not_in(target_root: str, stage_dir: str, log=lambda _message:
     earlier leaves these entries where they were, and a failure here leaves the new package complete.
     """
     for parts in SUITE_FOLDERS + SUITE_FILES:
-        if os.path.exists(os.path.join(stage_dir, *parts)):
+        if carries_entry(stage_dir, parts):
             continue
         entry = os.path.join(target_root, *parts)
         if parts in SUITE_FOLDERS and os.path.isdir(entry):

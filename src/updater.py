@@ -105,6 +105,23 @@ def drop_packaged_data(stage_dir: str, log=lambda _message: None) -> None:
             shutil.rmtree(folder)
 
 
+def release_install_asset(release: Dict, language: Optional[str] = None) -> Optional[Dict]:
+    """The release asset an install downloads: the ZIP for `language`, else any ZIP, else None.
+
+    Without a language it answers whether the release can be installed at all.
+    """
+    assets = release.get("assets") or []
+    if language:
+        for asset in assets:
+            name = asset.get("name", "")
+            if name.endswith((f"_{language}.zip", f"-{language}.zip")):
+                return asset
+    for asset in assets:
+        if asset.get("name", "").endswith(".zip"):
+            return asset
+    return None
+
+
 def _strip_lua_comment(line: str) -> str:
     """Remove a trailing Lua '--' comment from one line.
 
@@ -631,7 +648,7 @@ class RFSuiteUpdaterApp:
             # 3. Local dist ZIPs
             local_builds = self._scan_local_dist_builds()
 
-            # Combine: Branches first, then Releases, then Local builds
+            # Combine: Branches, Releases, Local builds (the list shows the branches last)
             self.releases_data = branches + releases + local_builds
 
             if not self.releases_data:
@@ -659,10 +676,26 @@ class RFSuiteUpdaterApp:
             else:
                 filtered.append(r)
 
-        options = [r.get("tag_name", "") for r in filtered if r.get("tag_name")]
+        # The first entry is what an install takes when nobody opens the list, so a published package
+        # goes before any branch. A branch is built from its source; it comes first only when no
+        # release or local package is listed at all. The releases API documents no order, so the
+        # releases are sorted newest first by their publication time here.
+        releases = [r for r in filtered if not r.get("is_branch") and not r.get("is_local_dist")]
+        releases.sort(key=lambda r: r.get("published_at") or r.get("created_at") or "", reverse=True)
+        local_builds = [r for r in filtered if r.get("is_local_dist")]
+        branches = [r for r in filtered if r.get("is_branch")]
+        filtered = releases + local_builds + branches
+
+        filtered = [r for r in filtered if r.get("tag_name")]
+        options = [r["tag_name"] for r in filtered]
         self.release_combo["values"] = options
         if options:
-            self.release_combo.current(0)
+            # The default is the newest release that carries a ZIP the install can use, or a local
+            # package. A release without one stays in the list. When nothing is installable the
+            # first entry stays the default rather than a branch.
+            default = next((i for i, r in enumerate(filtered)
+                            if r.get("is_local_dist") or (not r.get("is_branch") and release_install_asset(r))), 0)
+            self.release_combo.current(default)
             self._on_release_selected(None)
         else:
             self.selected_release_tag.set("")
@@ -770,22 +803,7 @@ class RFSuiteUpdaterApp:
                 download_url = None
                 is_branch = False
             else:
-                # Find matching language asset from release
-                assets = rel.get("assets", [])
-                matched_asset = None
-
-                for a in assets:
-                    name = a.get("name", "")
-                    if f"_{selected_lang}.zip" in name or f"-{selected_lang}.zip" in name:
-                        matched_asset = a
-                        break
-
-                if not matched_asset:
-                    for a in assets:
-                        if a.get("name", "").endswith(".zip"):
-                            matched_asset = a
-                            break
-
+                matched_asset = release_install_asset(rel, selected_lang)
                 if not matched_asset:
                     messagebox.showerror("Error", f"No installation ZIP asset found in {sel_tag} for language '{selected_lang}'.")
                     return

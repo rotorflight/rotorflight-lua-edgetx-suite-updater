@@ -254,6 +254,25 @@ class RemoveEntriesNotInTests(unittest.TestCase):
                 updater.remove_entries_not_in(card, stage)
                 self.assertTrue(os.path.isfile(widget))
 
+    def test_a_staging_folder_that_cannot_be_read_stops_the_cleanup(self):
+        with tempfile.TemporaryDirectory() as card, tempfile.TemporaryDirectory() as stage:
+            write(stage, "WIDGETS/rfsuite/main.lua")
+            widget = write(card, "WIDGETS/rfsuite/main.lua")
+            real = updater.os.listdir
+
+            def refuse_stage(path="."):
+                if os.path.normcase(os.path.abspath(path)).startswith(os.path.normcase(os.path.abspath(stage))):
+                    raise PermissionError("denied")
+                return real(path)
+
+            updater.os.listdir = refuse_stage
+            try:
+                with self.assertRaises(PermissionError):
+                    updater.remove_entries_not_in(card, stage)
+            finally:
+                updater.os.listdir = real
+            self.assertTrue(os.path.isfile(widget))
+
 
 class InstallWorkerOrderTests(unittest.TestCase):
     """A downgrade install that fails part way leaves the card no worse than an install without the cleanup."""

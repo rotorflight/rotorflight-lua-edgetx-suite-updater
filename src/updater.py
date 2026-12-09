@@ -159,13 +159,14 @@ def carries_entry(stage_dir: str, parts: tuple) -> bool:
 
     The card's FAT file system ignores case, so a package entry spelled differently has been copied
     onto the card's entry of that name; the staging folder may sit on a file system that does not, and
-    may then hold several spellings of one folder side by side.
+    may then hold several spellings of one folder side by side. A folder that cannot be read raises
+    rather than counting as absent, so it cannot cause the removal of what was copied from it.
     """
     if not parts:
         return True
     try:
         names = os.listdir(stage_dir)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
     return any(carries_entry(os.path.join(stage_dir, name), parts[1:])
                for name in names if name.lower() == parts[0].lower())

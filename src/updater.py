@@ -248,19 +248,17 @@ def carries_entry(stage_dir: str, parts: tuple) -> bool:
     """Whether the staged package has this entry under any letter case.
 
     The card's FAT file system ignores case, so a package entry spelled differently has been copied
-    onto the card's entry of that name; the staging folder may sit on a file system that does not.
+    onto the card's entry of that name; the staging folder may sit on a file system that does not, and
+    may then hold several spellings of one folder side by side.
     """
-    folder = stage_dir
-    for part in parts:
-        try:
-            names = os.listdir(folder)
-        except OSError:
-            return False
-        match = next((name for name in names if name.lower() == part.lower()), None)
-        if match is None:
-            return False
-        folder = os.path.join(folder, match)
-    return True
+    if not parts:
+        return True
+    try:
+        names = os.listdir(stage_dir)
+    except OSError:
+        return False
+    return any(carries_entry(os.path.join(stage_dir, name), parts[1:])
+               for name in names if name.lower() == parts[0].lower())
 
 
 def remove_entries_not_in(target_root: str, stage_dir: str, log=lambda _message: None) -> None:

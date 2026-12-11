@@ -133,9 +133,14 @@ class BranchTranslationTests(unittest.TestCase):
         for line in ('return Common.t(i18n, "other", "borrowed", "Borrowed")',
                      'return Common.t(i18n, key_of(mode), "Borrowed")',
                      'return Other.t(i18n, "other", "borrowed", "Borrowed")',
-                     'return Other.tr("app.dialogs.save", "Save changes?")'):
+                     'return Other.tr("app.dialogs.save", "Save changes?")',
+                     'return Other. tr("app.dialogs.save", "Save changes?")',
+                     'return Other.\n  tr("app.dialogs.save", "Save changes?")',
+                     'return obj : tr("app.dialogs.save", "Save changes?")',
+                     'return Other. tr and tr("app.dialogs.save") or "Save changes?"',
+                     'return Common. t(i18n, "title", "Title")'):
             with self.subTest(line=line):
-                self.assertNotRegex(self.translate(PAGE_T + line), re.compile(r'\w\s*\.\s*"'))
+                self.assertNotRegex(self.translate(PAGE_T + line), re.compile(r'\w\s*[.:]\s*"'))
 
     def test_a_page_built_by_build_simple_page(self):
         self.assertEqual(
@@ -154,6 +159,20 @@ class BranchTranslationTests(unittest.TestCase):
     def test_a_tr_call_after_a_concatenation(self):
         self.assertEqual(self.translate('x = "> "..tr("app.dialogs.save", "Save changes?")'),
                          'x = "> ".."Speichern?"')
+        for comment in ("-- Save prompt:", "-- Save prompt.", "-- a.b:c"):
+            with self.subTest(comment=comment):
+                self.assertEqual(self.translate('x = ' + comment + '\n  tr("app.dialogs.save", "Save changes?")'),
+                                 'x = ' + comment + '\n  "Speichern?"')
+        self.assertEqual(self.translate('x = Other. -- note\n  tr("app.dialogs.save", "Save changes?")'),
+                         'x = Other. -- note\n  tr("app.dialogs.save", "Save changes?")')
+        opening, closing = "[" + "[", "]" + "]"  # a level-0 long bracket
+        for prefix in ('x = ' + opening + '.--' + closing + ' .. ', 'x = 1. --' + opening + ' note ' + closing + ' .. ',
+                       'x = ' + opening + '.--' + closing + ' ..\n  ', 'x = 1. --[=[ note ]=] ..\n  '):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(self.translate(prefix + 'tr("app.dialogs.save", "Save changes?")'),
+                                 prefix + '"Speichern?"')
+        self.assertEqual(self.translate('x = "> " .. tr("app.dialogs.save", "Save changes?")'),
+                         'x = "> " .. "Speichern?"')
 
     def test_a_key_only_english_has_shows_the_english_table(self):
         self.assertTranslates((

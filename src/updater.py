@@ -345,9 +345,30 @@ def precompile_i18n(content: str, file_name: str) -> str:
     out of the archive it installs. When the suite adds a rule there, it has to be added here too.
 
     Two patterns are stricter than the suite's, where a match would leave invalid Lua behind: a quoted
-    fallback ends at the first quote that is not escaped (lua_string), and tr(...) is not taken out of a
-    qualified name.
+    fallback ends at the first quote that is not escaped (lua_string), and no call is taken out of a
+    qualified name, also with whitespace after its dot (qualified).
     """
+    # Whether the call a rule matched is the member part of a qualified name (`Other.tr(...)`,
+    # `Other. tr(...)`, `obj:tr(...)`), read off the Lua token before it, skipping whitespace and,
+    # when the call starts a line, the line comments of the lines above (a comment cannot end before
+    # code on its own line). Replacing such a call would leave `Other."..."` behind. The two dots of a
+    # concatenation are no such token. A long string or block comment inside one of those lines is
+    # taken out first; one spanning several lines is not modelled.
+    def qualified(m):
+        before = m.string[:m.start()]
+        head, newline, line = before.rpartition("\n")
+        if not line.strip():
+            before = head
+            while True:
+                before = before.rstrip()
+                head, newline, line = before.rpartition("\n")
+                code = _strip_lua_comment(re.sub(r"(?:--)?\[(=*)\[.*?\]\1\]", " ", line))
+                if code == line:
+                    break
+                before = head + newline + code
+        before = before.rstrip()
+        return before.endswith(":") or (before.endswith(".") and not before.endswith(".."))
+
     # A quoted Lua string as the rules below read it: the quote, then its text up to the same quote that no
     # backslash escapes. Stopping at an escaped one would leave the rest of a fallback such as
     # "Say \"yes\"" behind.
@@ -403,6 +424,8 @@ def precompile_i18n(content: str, file_name: str) -> str:
         # shipped as written and showed its English fallback in every locale.
         pattern = r'(?<![\w.])(?:pageText|t)\s*\(\s*(?:(?:[a-zA-Z0-9_.]+\s+and\s+)?(?:[a-zA-Z0-9_.]+\.)?i18n|nil)\s*,\s*["\']([^"\']+)["\'](?:\s*,\s*(["\'])(.*?)\2)?\s*\)'
         def sub_pagetext(m):
+            if qualified(m):
+                return m.group(0)
             key = m.group(1)
             # A fallback that is itself a marker is not carried inside this one: the resolver
             # makes a single pass, so it would reach the radio as marker text.
@@ -498,19 +521,21 @@ def precompile_i18n(content: str, file_name: str) -> str:
         return f'"@i18n({key}|{fallback})@"'
     content = re.sub(pattern_i18n_full, sub_i18n_full, content)
 
-    # Not after a name's dot or colon; the two dots of a concatenation are neither.
-    unqualified = r'(?<![\w:])(?<!(?<!\.)\.)'
     # Pattern: tr and tr("key") or "fallback"
-    pattern_tr_or = unqualified + r'tr\s+and\s+tr\s*\(\s*["\']([^"\']+)["\']\s*\)\s*or\s*' + lua_string(2)
+    pattern_tr_or = r'(?<!\w)tr\s+and\s+tr\s*\(\s*["\']([^"\']+)["\']\s*\)\s*or\s*' + lua_string(2)
     def sub_tr_or(m):
+        if qualified(m):
+            return m.group(0)
         key = m.group(1)
         fallback = encode_fallback(m.group(3))
         return f'"@i18n({key}|{fallback})@"'
     content = re.sub(pattern_tr_or, sub_tr_or, content)
 
     # Pattern: tr("key", "fallback")
-    pattern_tr_call = unqualified + r'tr\s*\(\s*["\']([a-zA-Z0-9_]+\.[a-zA-Z0-9_\.]+)["\']\s*,\s*(["\'])(.*?)\2\s*\)'
+    pattern_tr_call = r'(?<!\w)tr\s*\(\s*["\']([a-zA-Z0-9_]+\.[a-zA-Z0-9_\.]+)["\']\s*,\s*(["\'])(.*?)\2\s*\)'
     def sub_tr_call(m):
+        if qualified(m):
+            return m.group(0)
         key = m.group(1)
         fallback = encode_fallback(m.group(3))
         return f'"@i18n({key}|{fallback})@"'

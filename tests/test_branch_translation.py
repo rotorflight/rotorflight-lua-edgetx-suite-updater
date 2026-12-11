@@ -132,7 +132,8 @@ class BranchTranslationTests(unittest.TestCase):
         # no Lua parser accepts, so the radio could not load the page at all.
         for line in ('return Common.t(i18n, "other", "borrowed", "Borrowed")',
                      'return Common.t(i18n, key_of(mode), "Borrowed")',
-                     'return Other.t(i18n, "other", "borrowed", "Borrowed")'):
+                     'return Other.t(i18n, "other", "borrowed", "Borrowed")',
+                     'return Other.tr("app.dialogs.save", "Save changes?")'):
             with self.subTest(line=line):
                 self.assertNotRegex(self.translate(PAGE_T + line), re.compile(r'\w\s*\.\s*"'))
 
@@ -149,6 +150,10 @@ class BranchTranslationTests(unittest.TestCase):
                      'x = tr and tr("app.dialogs.save") or "Save changes?"'):
             with self.subTest(line=line):
                 self.assertEqual(self.translate(line), 'x = "Speichern?"')
+
+    def test_a_tr_call_after_a_concatenation(self):
+        self.assertEqual(self.translate('x = "> "..tr("app.dialogs.save", "Save changes?")'),
+                         'x = "> ".."Speichern?"')
 
     def test_a_key_only_english_has_shows_the_english_table(self):
         self.assertTranslates((
@@ -187,6 +192,26 @@ class BranchTranslationTests(unittest.TestCase):
             self.assertEqual(len(staged), 1)
             with open(staged[0], "r", encoding="utf-8") as f:
                 self.assertEqual(f.read(), call)
+
+    def test_a_fallback_with_an_escaped_quote(self):
+        # Cut at the escaped quote, the rest of the string would stay behind as invalid Lua. A key no
+        # table has shows the fallback as it was written.
+        self.assertTranslates((
+            (r'{ titleKey = "head", titleFallback = "The \"head\"" }',
+             '{ titleKey = "head", titleFallback = "Abschnitt" }'),
+            (r'{ labelKey = "row", fallback = "The \"row\"", x = 1 }',
+             '{ labelKey = "row", fallback = "Schalter", x = 1 }'),
+            (r'{ valueKey = "value", valueFallback = "Say \"yes\"" }',
+             '{ valueKey = "value", valueFallback = "Ein" }'),
+            (r'{ valueKey = "nowhere", valueFallback = "Say \"yes\"" }',
+             r'{ valueKey = "nowhere", valueFallback = "Say \"yes\"" }'),
+            (r"{ valueKey = 'nowhere', valueFallback = 'It\'s \\ on\n' }",
+             r'{ valueKey = "nowhere", valueFallback = "It' + "'" + r's \\ on\n" }'),
+            (r'return buildSimplePage(ctx, "demo", "head", "The \"head\"", {})',
+             'return buildSimplePage(ctx, "demo", "head", "Abschnitt", {})'),
+            (r'x = t(ctx.i18n, "nowhere", "Say \"yes\"")', r'x = "Say \"yes\""'),
+            (r'x = tr and tr("app.dialogs.save") or "Say \"yes\""', 'x = "Speichern?"'),
+        ))
 
     def test_a_source_without_translations_is_left_as_it_is(self):
         source = 'local M = {}\nfunction M.t(a) return a end\nlocal at = format("x", "y")\nreturn M\n'

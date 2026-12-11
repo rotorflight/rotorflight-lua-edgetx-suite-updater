@@ -343,8 +343,20 @@ def precompile_i18n(content: str, file_name: str) -> str:
     because a package carries no language table: a call left in place shows its English fallback on the
     radio. They are built in rather than run from the branch, so that an install does not execute code
     out of the archive it installs. When the suite adds a rule there, it has to be added here too.
+
+    Two patterns are stricter than the suite's, where a match would leave invalid Lua behind: a quoted
+    fallback ends at the first quote that is not escaped (lua_string), and tr(...) is not taken out of a
+    qualified name.
     """
+    # A quoted Lua string as the rules below read it: the quote, then its text up to the same quote that no
+    # backslash escapes. Stopping at an escaped one would leave the rest of a fallback such as
+    # "Say \"yes\"" behind.
+    def lua_string(quote_group):
+        return r'(["\'])((?:\\.|(?!\%d)[^\\\n])*)\%d' % (quote_group, quote_group)
+
     def encode_fallback(s):
+        # The quotes without their backslash: the resolving pass escapes what it inserts.
+        s = re.sub(r'\\(.)', lambda m: m.group(1) if m.group(1) in '"\'' else m.group(0), s)
         return s.replace('|', '__PIPE__').replace(')', '__RPAREN__').replace('(', '__LPAREN__').replace(',', '__COMMA__').replace('@', '__AT__')
 
     # 1. Find pageT / Common.pageT prefix
@@ -401,7 +413,7 @@ def precompile_i18n(content: str, file_name: str) -> str:
         content = re.sub(pattern, sub_pagetext, content)
 
         # Support titleKey = "key", titleFallback = "fallback"
-        pattern_title = r'\btitleKey\s*=\s*["\']([^"\']+)["\']\s*,\s*titleFallback\s*=\s*(["\'])(.*?)\2'
+        pattern_title = r'\btitleKey\s*=\s*["\']([^"\']+)["\']\s*,\s*titleFallback\s*=\s*' + lua_string(2)
         def sub_title(m):
             key = m.group(1)
             fallback = encode_fallback(m.group(3))
@@ -409,7 +421,7 @@ def precompile_i18n(content: str, file_name: str) -> str:
         content = re.sub(pattern_title, sub_title, content)
 
         # Support labelKey = "key", labelFallback = "fallback" or fallback = "fallback"
-        pattern_label = r'\blabelKey\s*=\s*["\']([^"\']+)["\']\s*,\s*(labelFallback|fallback)\s*=\s*(["\'])(.*?)\3'
+        pattern_label = r'\blabelKey\s*=\s*["\']([^"\']+)["\']\s*,\s*(labelFallback|fallback)\s*=\s*' + lua_string(3)
         def sub_label(m):
             key = m.group(1)
             prop = m.group(2)
@@ -420,7 +432,7 @@ def precompile_i18n(content: str, file_name: str) -> str:
         # Support valueKey = "key", valueFallback = "fallback" -- the other half of the
         # row that labelKey/labelFallback above covers. A settings row carries both, and
         # resolving only the label leaves every value in English.
-        pattern_value = r'\bvalueKey\s*=\s*["\']([^"\']+)["\']\s*,\s*(valueFallback|fallback)\s*=\s*(["\'])(.*?)\3'
+        pattern_value = r'\bvalueKey\s*=\s*["\']([^"\']+)["\']\s*,\s*(valueFallback|fallback)\s*=\s*' + lua_string(3)
         def sub_value(m):
             key = m.group(1)
             prop = m.group(2)
@@ -444,7 +456,7 @@ def precompile_i18n(content: str, file_name: str) -> str:
     # buildSimplePage(ctx, "pageKey", "sectionKey", "Fallback", rows) -- so none of the
     # key = value patterns above can see it, and it stayed English in every locale.
     pattern_section = (r'(\bbuildSimplePage\s*\(\s*[^,]+,\s*)(["\'])([^"\']+)\2(\s*,\s*)'
-                       r'(["\'])([^"\']+)\5(\s*,\s*)(["\'])(.*?)\8')
+                       r'(["\'])([^"\']+)\5(\s*,\s*)' + lua_string(8))
     def sub_section(m):
         page_key, section_key = m.group(3), m.group(6)
         fallback = encode_fallback(m.group(9))
@@ -463,7 +475,7 @@ def precompile_i18n(content: str, file_name: str) -> str:
 
     # 5. Widget dynamic translation in runtime.lua & fullscreen_menu.lua
     # Pattern: (t and t("widgets.dashboard.key")) or "fallback"
-    pattern_widget_t_and_t = r'\(?\s*\(?\s*\bt\s+and\s+t\s*\(\s*["\']([^"\']+)["\']\s*\)\s*\)?\s*\)?\s*or\s*(["\'])(.*?)\2'
+    pattern_widget_t_and_t = r'\(?\s*\(?\s*\bt\s+and\s+t\s*\(\s*["\']([^"\']+)["\']\s*\)\s*\)?\s*\)?\s*or\s*' + lua_string(2)
     def sub_widget_t_and_t(m):
         key = m.group(1)
         fallback = encode_fallback(m.group(3))
@@ -479,15 +491,17 @@ def precompile_i18n(content: str, file_name: str) -> str:
     content = re.sub(pattern_widget_t, sub_widget_t, content)
 
     # Pattern: state.i18n and state.i18n.t and state.i18n.t("key") or "fallback"
-    pattern_i18n_full = r'\b(?:[a-zA-Z0-9_]+\.)?i18n\s+and\s+(?:[a-zA-Z0-9_]+\.)?i18n\.t\s+and\s+(?:[a-zA-Z0-9_]+\.)?i18n\.t\s*\(\s*["\']([^"\']+)["\']\s*\)\s*or\s*(["\'])(.*?)\2'
+    pattern_i18n_full = r'\b(?:[a-zA-Z0-9_]+\.)?i18n\s+and\s+(?:[a-zA-Z0-9_]+\.)?i18n\.t\s+and\s+(?:[a-zA-Z0-9_]+\.)?i18n\.t\s*\(\s*["\']([^"\']+)["\']\s*\)\s*or\s*' + lua_string(2)
     def sub_i18n_full(m):
         key = m.group(1)
         fallback = encode_fallback(m.group(3))
         return f'"@i18n({key}|{fallback})@"'
     content = re.sub(pattern_i18n_full, sub_i18n_full, content)
 
+    # Not after a name's dot or colon; the two dots of a concatenation are neither.
+    unqualified = r'(?<![\w:])(?<!(?<!\.)\.)'
     # Pattern: tr and tr("key") or "fallback"
-    pattern_tr_or = r'\btr\s+and\s+tr\s*\(\s*["\']([^"\']+)["\']\s*\)\s*or\s*(["\'])(.*?)\2'
+    pattern_tr_or = unqualified + r'tr\s+and\s+tr\s*\(\s*["\']([^"\']+)["\']\s*\)\s*or\s*' + lua_string(2)
     def sub_tr_or(m):
         key = m.group(1)
         fallback = encode_fallback(m.group(3))
@@ -495,7 +509,7 @@ def precompile_i18n(content: str, file_name: str) -> str:
     content = re.sub(pattern_tr_or, sub_tr_or, content)
 
     # Pattern: tr("key", "fallback")
-    pattern_tr_call = r'\btr\s*\(\s*["\']([a-zA-Z0-9_]+\.[a-zA-Z0-9_\.]+)["\']\s*,\s*(["\'])(.*?)\2\s*\)'
+    pattern_tr_call = unqualified + r'tr\s*\(\s*["\']([a-zA-Z0-9_]+\.[a-zA-Z0-9_\.]+)["\']\s*,\s*(["\'])(.*?)\2\s*\)'
     def sub_tr_call(m):
         key = m.group(1)
         fallback = encode_fallback(m.group(3))

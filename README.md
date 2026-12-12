@@ -64,6 +64,10 @@ The window title shows the updater's version. The workflows set `UPDATER_VERSION
 - The updater uses `tkinter` for the GUI. Ensure your Python install includes Tk support.
   - macOS: the python.org installer typically includes Tk.
   - Linux: install your distro's `python3-tk` package.
+- HTTPS: the packaged app carries its own CA certificates (`certifi`, in `requirements_updater.txt`) in addition to
+  those OpenSSL finds by default (the Windows certificate store, `SSL_CERT_FILE`, the system bundle where the build's
+  path exists). The macOS Keychain is not read; a certificate only the Keychain holds needs `SSL_CERT_FILE`. `--check-tls`, from a source run or the macOS or Linux build, opens a connection to GitHub
+  and exits with 0 when it verifies (any HTTP answer), 1 otherwise; the log names the certificates loaded at start.
 - macOS icon: generate `icon.icns` from the Windows `.ico` with:
   - `python3 src/build_icon_icns.py`
 

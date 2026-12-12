@@ -15,6 +15,7 @@ import zipfile
 import threading
 import platform
 import re
+import ssl
 import urllib.request
 import urllib.error
 import webbrowser
@@ -2173,14 +2174,67 @@ class RFSuiteUpdaterApp:
                 shutil.copy2(s, d)
 
 
+# Opened by --check-tls; any HTTP answer from it proves the certificate chain verified.
+TLS_CHECK_URL = "https://api.github.com/"
+
+
+def build_tls_context() -> Tuple[ssl.SSLContext, str]:
+    """The context every HTTPS request uses: what OpenSSL finds by default plus the certifi bundle.
+
+    A packaged build carries its own OpenSSL, which looks for certificates only where the build
+    machine kept them -- on macOS inside a python.org framework a pilot's Mac does not have, on
+    Linux in Debian's /usr/lib/ssl. Without a bundle of its own every request then fails to
+    verify. What OpenSSL finds by default stays loaded (on Windows the system's store, a bundle
+    named by SSL_CERT_FILE), so nothing that verifies today stops verifying; the macOS Keychain
+    is not read. Returns the context and a line for the log.
+    """
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+        ctx.load_verify_locations(cafile=certifi.where())
+        source = "system certificates + certifi " + getattr(certifi, "__version__", "?")
+    except ImportError:
+        source = "system certificates only (certifi not installed)"
+    except (OSError, ssl.SSLError) as exc:
+        source = f"system certificates only (certifi bundle not loaded: {exc})"
+    return ctx, f"TLS: {source}, {ctx.cert_store_stats().get('x509_ca', 0)} CA certificates loaded"
+
+
+def install_tls_context() -> str:
+    """Make urllib's urlopen use build_tls_context() for every HTTPS request; returns the log line."""
+    ctx, note = build_tls_context()
+    urllib.request.install_opener(urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx)))
+    return note
+
+
+def check_tls(url: str = TLS_CHECK_URL, timeout: float = 15) -> int:
+    """--check-tls: 0 when an HTTPS request to GitHub verifies, 1 when it does not."""
+    print(install_tls_context())
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "RFSuite-EdgeTX-Updater"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = resp.status
+    except urllib.error.HTTPError as exc:
+        status = exc.code  # rate limited or refused, but the certificate verified
+    except (urllib.error.URLError, OSError) as exc:
+        print(f"TLS check FAILED for {url}: {getattr(exc, 'reason', exc)}")
+        return 1
+    print(f"TLS check OK for {url}: HTTP {status}")
+    return 0
+
+
 def main():
     # For scripts and CI, from a source run or the Linux build. The windowed Windows build has no
     # console; its version is in the window title and the file properties.
     if "--version" in sys.argv[1:]:
         print(APP_VERSION)
         return
+    if "--check-tls" in sys.argv[1:]:
+        sys.exit(check_tls())
+    tls_note = install_tls_context()
     root = tk.Tk()
     app = RFSuiteUpdaterApp(root)
+    app.log(tls_note)
     root.mainloop()
 
 

@@ -2,4 +2,6 @@
 # Install with: pip install -r requirements_updater.txt
 
 requests>=2.28.0
+# CA certificates for HTTPS in the packaged app (its own OpenSSL finds none on macOS)
+certifi
 pyinstaller>=5.0.0

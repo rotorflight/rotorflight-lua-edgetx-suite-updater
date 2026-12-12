@@ -7,6 +7,7 @@ import importlib.util
 import os
 import shutil
 import tempfile
+import threading
 import types
 import unittest
 import zipfile
@@ -300,6 +301,8 @@ class InstallWorkerOrderTests(unittest.TestCase):
 
         logs = []
         host = types.SimpleNamespace(
+            install_gate=threading.Lock(),
+            install_closing=False,
             log=logs.append,
             set_status=lambda _text, is_error=False: None,
             root=types.SimpleNamespace(after=lambda _ms, _fn=None: None),
@@ -343,10 +346,10 @@ class InstallWorkerOrderTests(unittest.TestCase):
         self.assertTrue(self.failed(logs), logs)
         self.assertTrue(set(self.INSTALLED) | set(self.ENTRIES) | set(self.UNRELATED) <= files, files)
 
-    def test_a_copy_that_fails_leaves_the_entries(self):
+    def test_a_copy_that_fails_leaves_the_installed_suite_and_the_entries(self):
         files, logs = self.install(fail_copy=True)
         self.assertTrue(self.failed(logs), logs)
-        self.assertTrue(set(self.ENTRIES) | set(self.UNRELATED) <= files, files)
+        self.assertEqual(files, set(self.INSTALLED) | set(self.ENTRIES) | set(self.UNRELATED))
 
     def test_an_entry_that_cannot_be_removed_leaves_the_new_package_complete(self):
         self.replace("remove_entries_not_in", self.refuse)

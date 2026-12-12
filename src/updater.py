@@ -360,6 +360,59 @@ def drop_packaged_data(stage_dir: str, log=lambda _message: None) -> None:
             shutil.rmtree(folder)
 
 
+# Where an install copies the package on the card before it replaces the installed suite. EdgeTX
+# opens only its own named folders (SCRIPTS, WIDGETS, TEMPLATES, ...), so a folder here is not loaded.
+CARD_STAGING_FOLDER = ".rfsuite-install"
+
+# What the pilot is told about the card when an install fails.
+CARD_UNCHANGED = "The suite on the card was not changed."
+CARD_INCOMPLETE = ("The suite on the card is now incomplete and may not start on the radio. "
+                   "Run the install again before you fly.")
+CARD_NEW_COMPLETE = ("The new suite is complete on the card, but some files of the previous one "
+                     "may be left beside it.")
+
+
+class InstallClosed(Exception):
+    """The window was closed during an install, before the install began to replace the suite."""
+
+
+def stage_on_card(stage_dir: str, target_root: str, copy_tree, log=lambda _message: None) -> str:
+    """Copies the package into a staging folder on the card and returns its path.
+
+    This is the long part of an install. It runs while the installed suite is still complete, so a
+    card that fills up or is pulled here, or a window closed here, leaves that suite as it was. A
+    staging folder left by an earlier install is removed first; one that cannot be removed raises.
+    """
+    staging = os.path.join(target_root, CARD_STAGING_FOLDER)
+    if os.path.lexists(staging):
+        log("Removing the staging folder an earlier install left on the card...")
+        shutil.rmtree(staging)
+    copy_tree(stage_dir, staging)
+    return staging
+
+
+def move_staged_into_place(staging: str, target_root: str) -> None:
+    """Moves the staged package from its staging folder to its place on the card.
+
+    Renames on one volume, so no file data is written: a folder the card does not have yet moves
+    whole, a file replaces the card's file of that name. The staging folder is removed afterwards.
+    """
+    def move(src: str, dst: str) -> None:
+        if os.path.isdir(src):
+            if not os.path.lexists(dst):
+                os.rename(src, dst)
+                return
+            os.makedirs(dst, exist_ok=True)
+            for name in os.listdir(src):
+                move(os.path.join(src, name), os.path.join(dst, name))
+        else:
+            os.replace(src, dst)
+
+    for name in os.listdir(staging):
+        move(os.path.join(staging, name), os.path.join(target_root, name))
+    shutil.rmtree(staging, ignore_errors=True)
+
+
 def release_install_asset(release: Dict, language: Optional[str] = None) -> Optional[Dict]:
     """The release asset an install downloads: the ZIP for `language`, else any ZIP, else None.
 
@@ -902,6 +955,17 @@ class RFSuiteUpdaterApp:
         self.include_prereleases = tk.BooleanVar(value=True)
         self.local_zip_path = tk.StringVar()
         self.is_local_mode = tk.BooleanVar(value=False)
+        self.install_phase = None  # set while an install runs, see _run_installer_worker
+        self.install_temp_dir = None
+        # Held by _on_close while it asks, and by the worker when it starts to replace the suite.
+        self.install_gate = threading.Lock()
+        self.install_closing = False
+        self.close_question_open = False
+
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        if sys.platform == "darwin":
+            # Quit from the app or Dock menu calls exit directly unless this command is defined.
+            self.root.createcommand("tk::mac::Quit", self._on_close)
 
         self._configure_styles()
         self._build_ui()
@@ -1450,6 +1514,8 @@ class RFSuiteUpdaterApp:
                 self.selected_language.set(available_langs[0])
 
     def start_install_async(self):
+        if self.install_phase:  # one install at a time, until its result has been shown
+            return
         target_root = self.selected_drive.get().strip()
         if not target_root or not os.path.exists(target_root):
             messagebox.showerror("Error", "Please select a valid Radio SD Card target folder.")
@@ -1496,20 +1562,77 @@ class RFSuiteUpdaterApp:
         self.install_btn.configure(state="disabled")
         self.progress_bar.start(10)
         self.set_status("Installation in progress...")
+        self.install_phase = "preparing"  # already now, so closing before the worker starts also asks
 
-        threading.Thread(
-            target=self._run_installer_worker,
-            args=(target_root, download_url, zip_path, is_branch, selected_lang),
-            daemon=True
-        ).start()
+        try:
+            threading.Thread(
+                target=self._run_installer_worker,
+                args=(target_root, download_url, zip_path, is_branch, selected_lang),
+                daemon=True
+            ).start()
+        except RuntimeError as e:  # no thread for the install: nothing was touched, say so and allow a retry
+            message = f"{e}\n\n{CARD_UNCHANGED}"
+            self.log(f"❌ Error during installation: {e}")
+            self._install_finished(lambda: messagebox.showerror("Installation Failed", message))
+
+    def _on_close(self):
+        """Closes the window; while an install runs, only after the pilot confirms.
+
+        While the question is open the worker cannot start to replace the suite, so the answer is
+        given on what the card holds; a confirmed close stops the worker before that point. The
+        worker is a daemon thread and may end with the window before its own cleanup, so the
+        temporary download folder is removed here while the install has not yet reached the card's
+        suite. A staging folder on the card is removed by the next install.
+        """
+        if self.close_question_open:  # a second close request while the question is open
+            return
+        self.close_question_open = True
+        try:
+            with self.install_gate:
+                phase = self.install_phase
+                if phase and not self._confirm_close_during_install(phase):
+                    return
+                self.install_closing = bool(phase)
+        finally:
+            self.close_question_open = False
+        # Only while preparing: from "replacing" on the worker still needs the staged files, and
+        # without them it would take the new suite's entries for ones the package does not carry.
+        if phase == "preparing" and self.install_temp_dir:
+            shutil.rmtree(self.install_temp_dir, ignore_errors=True)
+        self.root.destroy()
+
+    def _confirm_close_during_install(self, phase: str) -> bool:
+        if phase == "replacing":
+            text = ("The install is replacing the suite on the card right now. If you close the "
+                    "window, the suite on the card is left incomplete and may not start.")
+        elif phase == "finishing":
+            text = "The install is almost done. The new suite is already complete on the card."
+        else:
+            text = ("An install is running. If you close the window now, it stops and the suite "
+                    "on the card stays as it was.")
+        self.log(f"Close requested during the install ({phase}).")
+        if not messagebox.askyesno("Install in progress", f"{text}\n\nClose anyway?",
+                                   icon="warning", default="no"):
+            self.log("Close cancelled; the install continues.")
+            return False
+        self.log("Closing during the install.")
+        return True
 
     def _run_installer_worker(self, target_root: str, download_url: Optional[str], local_zip_path: Optional[str], is_branch: bool, language: str):
         import tempfile
         temp_dir = None
+        staging = None
+        show_result = None
+        # What a failure, or closing the window, means for the card (read by _on_close):
+        # "preparing" leaves the installed suite as it was, "replacing" leaves it incomplete,
+        # "finishing" has the new suite complete on the card.
+        self.install_phase = "preparing"
+        self.install_temp_dir = None
 
         try:
             # Inside the try, so that a failure to create it reaches the pilot like any other.
             temp_dir = tempfile.mkdtemp(prefix="rfsuite_updater_")
+            self.install_temp_dir = temp_dir
 
             # Step 1: Obtain ZIP
             if download_url:
@@ -1565,22 +1688,26 @@ class RFSuiteUpdaterApp:
             else:
                 raise RuntimeError("Invalid package structure: Neither 'src' source tree nor 'SCRIPTS' folder found.")
 
-            # Step 5: Clean old core directory to avoid orphan files
             self.set_status("Deploying files to radio SD card...")
             # First, so that a failure here stops the install before anything on the card is touched.
             drop_packaged_data(stage_out_dir, self.log)
-            remove_previous_code(target_root, self.log)
 
-            # Step 6: Copy new files to target
-            self.log(f"Copying files to target: {target_root}")
-            for item in os.listdir(stage_out_dir):
-                src_item = os.path.join(stage_out_dir, item)
-                dst_item = os.path.join(target_root, item)
-                if os.path.isdir(src_item):
-                    self._merge_copy_tree(src_item, dst_item)
-                else:
-                    os.makedirs(os.path.dirname(dst_item), exist_ok=True)
-                    shutil.copy2(src_item, dst_item)
+            # Step 5: Copy the package onto the card beside the installed suite, which stays complete.
+            self.log(f"Copying files to the card: {target_root}")
+            staging = os.path.join(target_root, CARD_STAGING_FOLDER)  # known before the copy, for the cleanup
+            stage_on_card(stage_out_dir, target_root, self._merge_copy_tree, self.log)
+
+            # Step 6: Replace the installed suite's code with the staged package. Renames only, so
+            # the time the card holds an incomplete suite is short. Not while a close question is
+            # open, and not at all once the pilot has closed the window.
+            with self.install_gate:
+                if self.install_closing:
+                    raise InstallClosed()
+                self.install_phase = "replacing"
+            remove_previous_code(target_root, self.log)
+            self.log("Moving the new files into place...")
+            move_staged_into_place(staging, target_root)
+            self.install_phase = "finishing"
 
             # Last, so that an install that fails earlier leaves the previous suite's scripts and widgets.
             remove_entries_not_in(target_root, stage_out_dir, self.log)
@@ -1588,19 +1715,41 @@ class RFSuiteUpdaterApp:
             self.log("✅ Installation completed successfully!")
             self.set_status("Installation complete! ✅")
             self.root.after(0, lambda: self._check_installed_version(target_root))
-            self.root.after(0, lambda: messagebox.showinfo("Success", f"Rotorflight Lua EdgeTX Suite ({language}) was successfully installed!"))
+            show_result = lambda: messagebox.showinfo("Success", f"Rotorflight Lua EdgeTX Suite ({language}) was successfully installed!")
 
         except Exception as e:
+            if self.install_closing:
+                return  # the window is gone and has nothing to show; the cleanup below still runs
             # Bound now: Python deletes `e` when this block ends, before the dialog callback runs.
             message = str(e) or type(e).__name__
             self.log(f"❌ Error during installation: {message}")
             self.set_status(f"Installation failed: {message}", is_error=True)
-            self.root.after(0, lambda: messagebox.showerror("Installation Failed", message))
+            card_state = {"preparing": CARD_UNCHANGED, "replacing": CARD_INCOMPLETE,
+                          "finishing": CARD_NEW_COMPLETE}.get(self.install_phase)
+            if card_state:
+                self.log(card_state)
+                message = f"{message}\n\n{card_state}"
+            show_result = lambda: messagebox.showerror("Installation Failed", message)
         finally:
+            # A pulled card cannot be cleaned up; that must not replace the cause the pilot is shown.
+            if staging:
+                shutil.rmtree(staging, ignore_errors=True)
             if temp_dir:
                 shutil.rmtree(temp_dir, ignore_errors=True)
-            self.root.after(0, self.progress_bar.stop)
-            self.root.after(0, lambda: self.install_btn.configure(state="normal"))
+            if not self.install_closing:  # a closed window has no Tk loop left to show anything
+                self.root.after(0, lambda: self._install_finished(show_result))
+
+    def _install_finished(self, show_result):
+        """On the Tk thread: shows the install's result, and only then ends the install, so that
+        closing the window still asks, and no other install starts, until the pilot has seen it."""
+        self.progress_bar.stop()
+        try:
+            if show_result:
+                show_result()
+        finally:
+            self.install_phase = None
+            self.install_temp_dir = None
+            self.install_btn.configure(state="normal")
 
     def _package_source_tree(self, repo_root: str, stage_out: str, lang: str):
         """Stages raw source code from a branch archive into EdgeTX structure with translation inlining."""

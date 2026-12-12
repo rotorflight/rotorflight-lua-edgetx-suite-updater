@@ -1,0 +1,466 @@
+"""An install that is cut short leaves the installed suite as it was, or tells the pilot it did not.
+
+Run from the repository root: python -m unittest discover -s tests
+"""
+
+import errno
+import importlib.util
+import os
+import shutil
+import tempfile
+import threading
+import types
+import unittest
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+UPDATER_PATH = os.path.join(HERE, "..", "src", "updater.py")
+
+_spec = importlib.util.spec_from_file_location("updater", UPDATER_PATH)
+updater = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(updater)
+
+
+def write(root, rel, text):
+    path = os.path.join(root, *rel.split("/"))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def snapshot(root):
+    """Every file under root with its text, by path relative to root."""
+    found = {}
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            path = os.path.join(dirpath, name)
+            with open(path, "r", encoding="utf-8") as f:
+                found[os.path.relpath(path, root).replace(os.sep, "/")] = f.read()
+    return found
+
+
+class Dialogs:
+    def __init__(self, answer=False):
+        self.shown = []
+        self.answer = answer
+
+    def showerror(self, title, message):
+        self.shown.append(("error", title, message))
+
+    def showinfo(self, title, message):
+        self.shown.append(("info", title, message))
+
+    def askyesno(self, title, message, **_kwargs):
+        self.shown.append(("ask", title, message))
+        return self.answer
+
+
+class FakeCardInstallTests(unittest.TestCase):
+    INSTALLED = {
+        "SCRIPTS/TOOLS/rfsuite.lua": "old entry",
+        "SCRIPTS/RFSUITE/core/main.lua": "old core",
+        "SCRIPTS/RFSUITE/core/lib/a.lua": "old a",
+        "SCRIPTS/RFSUITE/core/lib/b.lua": "old b",
+        "SCRIPTS/RFSUITE/user/preferences.lua": "pilot data",
+        "WIDGETS/rfsuite/main.lua": "old widget",
+        "SCRIPTS/FUNCTIONS/mine.lua": "foreign",
+        "MODELS/model01.yml": "model",
+    }
+    PACKAGE = {
+        "SCRIPTS/TOOLS/rfsuite.lua": "new entry",
+        "SCRIPTS/RFSUITE/core/main.lua": "new core",
+        "SCRIPTS/RFSUITE/core/lib/a.lua": "new a",
+        "SCRIPTS/RFSUITE/core/lib/b.lua": "new b",
+        "SCRIPTS/RFSUITE/core/lib/c.lua": "new c",
+        "WIDGETS/rfsuite/main.lua": "new widget",
+        "WIDGETS/rfsuitesvc/main.lua": "new service",
+    }
+
+    def setUp(self):
+        self.work = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.work, True)
+        self.card = os.path.join(self.work, "card")
+        for rel, text in self.INSTALLED.items():
+            write(self.card, rel, text)
+        self.package = os.path.join(self.work, "package.zip")
+        with zipfile.ZipFile(self.package, "w") as zf:
+            for rel, text in self.PACKAGE.items():
+                zf.writestr(rel, text)
+        self.dialogs = Dialogs()
+        self.replace(updater, "messagebox", self.dialogs)
+
+    def replace(self, owner, name, replacement):
+        real = getattr(owner, name)
+        setattr(owner, name, replacement)
+        self.addCleanup(setattr, owner, name, real)
+
+    def fail_after(self, owner, name, calls, error):
+        """Lets `calls` calls of owner.name through, then raises `error` on every later one."""
+        real = getattr(owner, name)
+        count = {"n": 0}
+
+        def wrapper(*args, **kwargs):
+            count["n"] += 1
+            if count["n"] > calls:
+                raise error
+            return real(*args, **kwargs)
+
+        self.replace(owner, name, wrapper)
+
+    def install(self, run_callbacks=True):
+        self.logs = []
+        queued = []
+        self.queued = queued
+        self.host = types.SimpleNamespace(
+            install_gate=threading.Lock(),
+            install_closing=False,
+            close_question_open=False,
+            log=self.logs.append,
+            set_status=lambda _text, is_error=False: None,
+            root=types.SimpleNamespace(after=lambda _ms, fn=None: queued.append(fn)),
+            progress_bar=types.SimpleNamespace(stop=lambda: None),
+            install_btn=types.SimpleNamespace(configure=lambda **_kw: None),
+            _check_installed_version=lambda _root: None,
+        )
+        self.host._merge_copy_tree = types.MethodType(updater.RFSuiteUpdaterApp._merge_copy_tree, self.host)
+        self.host._install_finished = types.MethodType(updater.RFSuiteUpdaterApp._install_finished, self.host)
+        updater.RFSuiteUpdaterApp._run_installer_worker(self.host, self.card, None, self.package, False, "en")
+        if run_callbacks:
+            for callback in queued:
+                callback()
+        return snapshot(self.card)
+
+    def error_dialog(self):
+        errors = [d for d in self.dialogs.shown if d[0] == "error"]
+        self.assertEqual(len(errors), 1, self.dialogs.shown)
+        return errors[0][2]
+
+    def test_a_complete_install_puts_the_package_on_the_card_and_leaves_no_staging_folder(self):
+        files = self.install()
+        expected = dict(self.PACKAGE)
+        for rel in ("SCRIPTS/RFSUITE/user/preferences.lua", "SCRIPTS/FUNCTIONS/mine.lua", "MODELS/model01.yml"):
+            expected[rel] = self.INSTALLED[rel]
+        self.assertEqual(files, expected)
+        self.assertFalse(os.path.lexists(os.path.join(self.card, updater.CARD_STAGING_FOLDER)))
+        self.assertEqual([d[0] for d in self.dialogs.shown], ["info"])
+        self.assertIsNone(self.host.install_phase)
+
+    def test_a_card_that_fills_up_during_the_copy_keeps_the_installed_suite(self):
+        self.fail_after(shutil, "copy2", 3, OSError(errno.ENOSPC, "No space left on device"))
+        files = self.install()
+        self.assertEqual(files, self.INSTALLED)
+        self.assertFalse(os.path.lexists(os.path.join(self.card, updater.CARD_STAGING_FOLDER)))
+        message = self.error_dialog()
+        self.assertIn("No space left on device", message)
+        self.assertIn(updater.CARD_UNCHANGED, message)
+        self.assertIsNone(self.host.install_phase)
+
+    def test_a_card_pulled_during_the_copy_is_reported_with_its_own_cause(self):
+        self.fail_after(shutil, "copy2", 2, OSError(errno.EIO, "Input/output error"))
+        real_rmtree = shutil.rmtree
+
+        def pulled_rmtree(path, ignore_errors=False, *args, **kwargs):
+            if os.path.abspath(path).startswith(os.path.abspath(self.card)):
+                if ignore_errors:
+                    return  # the card is gone: nothing can be removed, and nothing is raised
+                raise OSError(errno.ENOENT, "No such device")
+            return real_rmtree(path, ignore_errors, *args, **kwargs)
+
+        self.replace(shutil, "rmtree", pulled_rmtree)
+        files = self.install()
+        # What the pulled card kept in the staging folder is ignored; the installed suite must be whole.
+        files = {rel: text for rel, text in files.items() if not rel.startswith(updater.CARD_STAGING_FOLDER + "/")}
+        self.assertEqual(files, self.INSTALLED)
+        message = self.error_dialog()
+        self.assertTrue(message.startswith("[Errno 5] Input/output error"), message)
+        self.assertIn(updater.CARD_UNCHANGED, message)
+
+    def test_a_failure_while_the_files_are_moved_into_place_says_the_suite_is_incomplete(self):
+        self.fail_after(os, "replace", 1, OSError(errno.EIO, "Input/output error"))
+        self.install()
+        message = self.error_dialog()
+        self.assertIn("Input/output error", message)
+        self.assertIn(updater.CARD_INCOMPLETE, message)
+        self.assertNotIn(updater.CARD_UNCHANGED, message)
+        self.assertIn(updater.CARD_INCOMPLETE, self.logs)
+        self.assertIsNone(self.host.install_phase)
+
+    def test_a_failure_after_the_new_suite_is_in_place_says_so(self):
+        def refuse(*_args, **_kwargs):
+            raise PermissionError(errno.EACCES, "Permission denied")
+
+        self.replace(updater, "remove_entries_not_in", refuse)
+        files = self.install()
+        message = self.error_dialog()
+        self.assertIn(updater.CARD_NEW_COMPLETE, message)
+        self.assertNotIn(updater.CARD_INCOMPLETE, message)
+        self.assertEqual(files["SCRIPTS/RFSUITE/core/lib/c.lua"], "new c")
+
+    def test_a_staging_folder_left_by_an_earlier_install_is_replaced(self):
+        write(self.card, updater.CARD_STAGING_FOLDER + "/SCRIPTS/RFSUITE/core/stale.lua", "stale")
+        files = self.install()
+        self.assertNotIn("SCRIPTS/RFSUITE/core/stale.lua", files)
+        self.assertEqual(files["SCRIPTS/RFSUITE/core/lib/c.lua"], "new c")
+        self.assertFalse(os.path.lexists(os.path.join(self.card, updater.CARD_STAGING_FOLDER)))
+
+    def test_a_staging_folder_that_cannot_be_removed_stops_before_the_card_changes(self):
+        write(self.card, updater.CARD_STAGING_FOLDER + "/x.lua", "stale")
+        real_rmtree = shutil.rmtree
+
+        def refuse(path, ignore_errors=False, *args, **kwargs):
+            if os.path.basename(path) == updater.CARD_STAGING_FOLDER:
+                if ignore_errors:
+                    return
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return real_rmtree(path, ignore_errors, *args, **kwargs)
+
+        self.replace(shutil, "rmtree", refuse)
+        files = self.install()
+        expected = dict(self.INSTALLED)
+        expected[updater.CARD_STAGING_FOLDER + "/x.lua"] = "stale"
+        self.assertEqual(files, expected)
+        self.assertIn(updater.CARD_UNCHANGED, self.error_dialog())
+
+
+    def test_a_failure_is_still_an_install_in_progress_until_the_pilot_has_seen_it(self):
+        self.fail_after(os, "replace", 1, OSError(errno.EIO, "Input/output error"))
+        self.install(run_callbacks=False)
+        self.assertEqual(self.host.install_phase, "replacing")  # closing now still asks
+        for callback in self.queued:
+            callback()
+        self.assertIn(updater.CARD_INCOMPLETE, self.error_dialog())
+        self.assertIsNone(self.host.install_phase)
+
+    def test_a_window_closed_while_the_files_are_copied_stops_before_the_suite_is_replaced(self):
+        """The copy ends while the close question is open: the install waits at the gate, then stops."""
+        copying = threading.Event()
+        copied = threading.Event()
+        real_copy = shutil.copy2
+
+        def slow_copy(src, dst, *args, **kwargs):
+            copying.set()
+            copied.wait(5)
+            return real_copy(src, dst, *args, **kwargs)
+
+        class WatchedGate:
+            """The install's gate, recording when the worker thread tries to take it."""
+
+            def __init__(self):
+                self.lock = threading.Lock()
+                self.worker_waits = threading.Event()
+
+            def __enter__(self):
+                if threading.current_thread() is not threading.main_thread():
+                    self.worker_waits.set()
+                self.lock.acquire()
+                return self
+
+            def __exit__(self, *_exc):
+                self.lock.release()
+
+            def locked(self):
+                return self.lock.locked()
+
+        self.replace(shutil, "copy2", slow_copy)
+        worker = threading.Thread(target=self.install, daemon=True)
+        self.addCleanup(worker.join, 5)
+        self.addCleanup(copied.set)
+        worker.start()
+        self.assertTrue(copying.wait(5))
+        host = self.host
+        gate = WatchedGate()
+        host.install_gate = gate  # the worker is still copying and has not reached the gate
+        host.root.destroy = lambda: None
+        host._confirm_close_during_install = types.MethodType(
+            updater.RFSuiteUpdaterApp._confirm_close_during_install, host)
+        seen_while_asking = []
+
+        def ask(*_args, **_kwargs):
+            copied.set()  # the copy finishes while the question is open
+            seen_while_asking.append(gate.worker_waits.wait(5))
+            worker.join(0.2)
+            seen_while_asking.append(worker.is_alive())
+            seen_while_asking.append(host.install_phase)
+            return True
+
+        self.dialogs.askyesno = ask
+        updater.RFSuiteUpdaterApp._on_close(host)
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        # The worker reached the gate during the question, was held there, and had not switched phase.
+        self.assertEqual(seen_while_asking, [True, True, "preparing"])
+        self.assertEqual(snapshot(self.card), self.INSTALLED)
+        self.assertEqual(self.dialogs.shown, [])
+        self.assertEqual(self.queued, [])  # nothing for a window that is gone
+        self.assertFalse([line for line in self.logs if "Error during installation" in line], self.logs)
+        self.assertFalse(os.path.lexists(os.path.join(self.card, updater.CARD_STAGING_FOLDER)))
+
+    def test_the_install_button_stays_disabled_until_the_result_has_been_shown(self):
+        self.fail_after(os, "replace", 1, OSError(errno.EIO, "Input/output error"))
+        self.install(run_callbacks=False)
+        button = []
+        self.host.install_btn = types.SimpleNamespace(configure=lambda **kw: button.append(kw.get("state")))
+        show = self.dialogs.showerror
+
+        def showerror(title, message):
+            show(title, message)
+            button.append("dialog shown")
+
+        self.dialogs.showerror = showerror
+        for callback in self.queued:
+            callback()
+        self.assertEqual(button, ["dialog shown", "normal"])
+
+    def test_no_second_install_starts_while_one_is_in_progress(self):
+        host = types.SimpleNamespace(install_phase="replacing")  # anything else it touched would raise
+        updater.RFSuiteUpdaterApp.start_install_async(host)
+        self.assertEqual(host.install_phase, "replacing")
+
+
+    def test_an_install_that_gets_no_thread_says_so_and_can_be_tried_again(self):
+        class NoThread:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def start(self):
+                raise RuntimeError("can't start new thread")
+
+        self.replace(updater, "threading", types.SimpleNamespace(Thread=NoThread, Lock=threading.Lock))
+        value = lambda v: types.SimpleNamespace(get=lambda: v)
+        button = []
+        host = types.SimpleNamespace(
+            install_phase=None,
+            selected_drive=value(self.card),
+            selected_language=value("en"),
+            is_local_mode=value(True),
+            local_zip_path=value(self.package),
+            install_btn=types.SimpleNamespace(configure=lambda **kw: button.append(kw.get("state"))),
+            progress_bar=types.SimpleNamespace(start=lambda _ms: None, stop=lambda: None),
+            set_status=lambda _text, is_error=False: None,
+            log=lambda _message: None,
+            _run_installer_worker=None,  # never started
+        )
+        host._install_finished = types.MethodType(updater.RFSuiteUpdaterApp._install_finished, host)
+        updater.RFSuiteUpdaterApp.start_install_async(host)
+        message = self.error_dialog()
+        self.assertIn("can't start new thread", message)
+        self.assertIn(updater.CARD_UNCHANGED, message)
+        self.assertIsNone(host.install_phase)
+        self.assertEqual(button, ["disabled", "normal"])
+        self.assertEqual(snapshot(self.card), self.INSTALLED)
+
+
+class MoveStagedIntoPlaceTests(unittest.TestCase):
+    def test_moves_new_folders_whole_merges_existing_ones_and_replaces_files(self):
+        with tempfile.TemporaryDirectory() as card:
+            write(card, "WIDGETS/Mine/main.lua", "foreign")
+            write(card, "SCRIPTS/TOOLS/rfsuite.lua", "old")
+            staging = os.path.join(card, updater.CARD_STAGING_FOLDER)
+            write(staging, "WIDGETS/rfsuite/main.lua", "new widget")
+            write(staging, "SCRIPTS/TOOLS/rfsuite.lua", "new")
+            updater.move_staged_into_place(staging, card)
+            self.assertEqual(snapshot(card), {
+                "WIDGETS/Mine/main.lua": "foreign",
+                "WIDGETS/rfsuite/main.lua": "new widget",
+                "SCRIPTS/TOOLS/rfsuite.lua": "new",
+            })
+
+
+class CloseDuringInstallTests(unittest.TestCase):
+    def close(self, phase, answer, during_question=None):
+        dialogs = Dialogs(answer)
+        real = updater.messagebox
+        updater.messagebox = dialogs
+        self.addCleanup(setattr, updater, "messagebox", real)
+        temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, temp_dir, True)
+        destroyed = []
+        host = types.SimpleNamespace(
+            install_phase=phase,
+            install_temp_dir=temp_dir if phase else None,
+            install_gate=threading.Lock(),
+            install_closing=False,
+            close_question_open=False,
+            log=lambda _message: None,
+            root=types.SimpleNamespace(destroy=lambda: destroyed.append(True)),
+        )
+        host._confirm_close_during_install = types.MethodType(
+            updater.RFSuiteUpdaterApp._confirm_close_during_install, host)
+        gate_held = []
+        ask = dialogs.askyesno
+
+        def ask_and_record(*args, **kwargs):
+            gate_held.append(host.install_gate.locked())
+            if during_question:
+                during_question(host)
+            return ask(*args, **kwargs)
+
+        dialogs.askyesno = ask_and_record
+        updater.RFSuiteUpdaterApp._on_close(host)
+        self.gate_held = gate_held
+        self.host = host
+        return dialogs.shown, bool(destroyed), os.path.isdir(temp_dir)
+
+    def test_without_an_install_the_window_closes_without_asking(self):
+        shown, destroyed, _temp_kept = self.close(None, answer=False)
+        self.assertEqual(shown, [])
+        self.assertTrue(destroyed)
+        self.assertFalse(self.host.install_closing)
+
+    def test_during_an_install_the_window_stays_open_unless_the_pilot_confirms(self):
+        shown, destroyed, temp_kept = self.close("preparing", answer=False)
+        self.assertEqual(len(shown), 1)
+        self.assertIn("stays as it was", shown[0][2])
+        self.assertFalse(destroyed)
+        self.assertTrue(temp_kept)
+        self.assertFalse(self.host.install_closing)
+
+    def test_the_question_holds_the_install_back_from_replacing_the_suite(self):
+        self.close("preparing", answer=False)
+        self.assertEqual(self.gate_held, [True])
+        self.assertFalse(self.host.install_gate.locked())
+
+    def test_a_confirmed_close_stops_the_install_and_removes_the_temporary_folder(self):
+        _shown, destroyed, temp_kept = self.close("preparing", answer=True)
+        self.assertTrue(destroyed)
+        self.assertTrue(self.host.install_closing)
+        self.assertFalse(temp_kept)
+
+    def test_a_close_after_the_install_reached_the_suite_keeps_the_staged_files(self):
+        """From "replacing" on the worker still reads the staged package; removing it would make it
+        take the new suite's entries for ones the package does not carry."""
+        for phase in ("replacing", "finishing"):
+            _shown, destroyed, temp_kept = self.close(phase, answer=True)
+            self.assertTrue(destroyed)
+            self.assertTrue(temp_kept, phase)
+
+    def test_a_second_close_request_during_the_question_is_ignored(self):
+        nested = []
+
+        def close_again(host):
+            closer = threading.Thread(target=updater.RFSuiteUpdaterApp._on_close, args=(host,), daemon=True)
+            closer.start()
+            closer.join(2)
+            nested.append(closer.is_alive())
+
+        shown, destroyed, _temp_kept = self.close("preparing", answer=False, during_question=close_again)
+        self.assertEqual(nested, [False])  # it returned instead of waiting for the question's lock
+        self.assertEqual(len(shown), 1)
+        self.assertFalse(destroyed)
+        self.assertFalse(self.host.close_question_open)
+
+    def test_closing_while_the_suite_is_replaced_warns_that_it_is_left_incomplete(self):
+        shown, _destroyed, _temp_kept = self.close("replacing", answer=False)
+        self.assertIn("left incomplete", shown[0][2])
+
+
+class WindowCloseIsGuardedTests(unittest.TestCase):
+    def test_the_window_registers_the_close_handler(self):
+        with open(UPDATER_PATH, "r", encoding="utf-8") as f:
+            source = f.read()
+        self.assertIn('self.root.protocol("WM_DELETE_WINDOW", self._on_close)', source)
+        self.assertIn('self.root.createcommand("tk::mac::Quit", self._on_close)', source)
+
+
+if __name__ == "__main__":
+    unittest.main()

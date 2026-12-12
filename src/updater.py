@@ -2174,8 +2174,9 @@ class RFSuiteUpdaterApp:
 
 
 def main():
-    # For scripts and CI, from a source run or the Linux build. The windowed Windows build has no
-    # console; its version is in the window title and the file properties.
+    # For scripts and CI, from a source run or any build. The windowed Windows build has no console
+    # of its own; it prints when its output is piped or redirected. Its version is also in the
+    # window title and the file properties.
     if "--version" in sys.argv[1:]:
         print(APP_VERSION)
         return

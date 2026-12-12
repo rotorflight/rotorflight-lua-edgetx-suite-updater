@@ -4,7 +4,10 @@ A standalone desktop utility for Windows, macOS, and Linux to easily install, up
 
 ## Features
 
-- **SD Card / Radio Auto-Detection**: Automatically identifies connected EdgeTX radios and drives.
+- **SD Card / Radio Auto-Detection**: Automatically identifies connected EdgeTX radios and drives. On Linux it looks
+  for a card up to two folder levels below `/media`, `/run/media`, `/mnt` and, on a Chromebook,
+  `/mnt/chromeos/removable` (as in `/media/<user>/<card>`); network shares mounted there are skipped. A card mounted elsewhere is
+  chosen with *Browse...*.
 - **GitHub Release Integration**: Downloads and installs official releases and pre-releases from GitHub.
 - **Multi-Language Support**: Installs language-specific packs (`en`, `de`, ...).
 - **User Settings Kept**: An install replaces the suite's code and never touches the folder that

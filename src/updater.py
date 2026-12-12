@@ -23,7 +23,7 @@ from tkinter import ttk, messagebox, filedialog
 from typing import List, Dict, Optional, Tuple
 
 APP_TITLE = "Rotorflight EdgeTX Suite Updater"
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 try:
     # gen_version_info.py writes the version a build was made for (release tag, snapshot,
     # PR-<n>, commit-<sha>). Without that file, as in a fresh checkout, APP_VERSION stays.

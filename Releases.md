@@ -1,3 +1,7 @@
+# 1.0.4
+
+- (in progress)
+
 # 1.0.3
 
 - Branch installs (for example `Branch: master`) stage the suite the way its packager does: the same translation rules, a translation call inside a string, a comment or a qualified name such as `Other.tr(...)` is left as written, and only the chosen language's sound pack is staged. The staged Lua therefore stays valid.

@@ -4,6 +4,7 @@ Rotorflight Lua EdgeTX Suite Updater / Installer
 A desktop utility to download, install, and update the Rotorflight Lua suite for EdgeTX radios.
 """
 
+import bisect
 import os
 import sys
 import json
@@ -336,6 +337,71 @@ def _strip_lua_comment(line: str) -> str:
     return line
 
 
+_LUA_SPACE = re.compile(r"[ \t\n\r\f\v]+")
+_LUA_LINE_COMMENT = re.compile(r"--[^\n\r]*")
+_LUA_FIRST_LINE = re.compile(r"#[^\n\r]*")
+_LUA_DIGITS = frozenset("0123456789")
+_LUA_LONG_OPEN = re.compile(r"\[(=*)\[")
+_LUA_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# As Lua's read_numeral: hex digits and dots, an exponent mark may carry a sign.
+_LUA_NUMBER = re.compile(r"0[xX](?:[pP][+-]?|[0-9A-Fa-f.])*|(?:[eE][+-]?|[0-9A-Fa-f.])+")
+# A short string: an escape takes the next character, a line break (\r\n or \n\r as one) or, after \z,
+# all following white space. An unescaped line break ends an unfinished string, as Lua stops there.
+_LUA_SHORT_STRING = {
+    quote: re.compile(quote + r"(?:[^%s\\\n\r]|\\z[ \t\n\r\f\v]*|\\(?:\r\n?|\n\r?)|\\.)*%s?" % (quote, quote), re.DOTALL)
+    for quote in ('"', "'")
+}
+
+
+def lua_tokens(text: str):
+    """Split Lua source into (kind, start, end) spans that cover it without gaps.
+
+    Kinds: "space" (also a leading byte order mark), "comment" (line, long of any level, and a first line
+    starting with '#'), "string"
+    (short with escapes, long of any level), "name", "number" and "symbol" ('...', '..', '::' and
+    every other character on its own). Only as much of Lua as finding token boundaries needs: an
+    unfinished string or comment runs to the end of its line or of the text, nothing is rejected.
+
+    """
+    i, n = 0, len(text)
+    if text.startswith("\ufeff"):
+        i = 1
+        yield "space", 0, i
+    if text.startswith("#", i):
+        start, i = i, _LUA_FIRST_LINE.match(text, i).end()
+        yield "comment", start, i
+    while i < n:
+        ch = text[i]
+        if ch in " \t\n\r\f\v":
+            kind, end = "space", _LUA_SPACE.match(text, i).end()
+        elif text.startswith("--", i):
+            kind = "comment"
+            m = _LUA_LONG_OPEN.match(text, i + 2)
+            if m:
+                close = text.find("]" + m.group(1) + "]", m.end())
+                end = n if close < 0 else close + len(m.group(1)) + 2
+            else:
+                end = _LUA_LINE_COMMENT.match(text, i).end()
+        elif ch == "[" and _LUA_LONG_OPEN.match(text, i):
+            m = _LUA_LONG_OPEN.match(text, i)
+            close = text.find("]" + m.group(1) + "]", m.end())
+            kind, end = "string", n if close < 0 else close + len(m.group(1)) + 2
+        elif ch in "\"'":
+            kind, end = "string", _LUA_SHORT_STRING[ch].match(text, i).end()
+        elif ch == "_" or ch.isascii() and ch.isalpha():
+            kind, end = "name", _LUA_NAME.match(text, i).end()
+        elif ch in _LUA_DIGITS or ch == "." and text[i + 1:i + 2] in _LUA_DIGITS:
+            kind, end = "number", _LUA_NUMBER.match(text, i).end()
+        elif text.startswith("...", i):
+            kind, end = "symbol", i + 3
+        elif text.startswith("..", i) or text.startswith("::", i):
+            kind, end = "symbol", i + 2
+        else:
+            kind, end = "symbol", i + 1
+        yield kind, i, end
+        i = end
+
+
 def precompile_i18n(content: str, file_name: str) -> str:
     """One Lua source with its translation calls and key/fallback rows turned into @i18n(...)@ tags.
 
@@ -346,28 +412,36 @@ def precompile_i18n(content: str, file_name: str) -> str:
 
     Two patterns are stricter than the suite's, where a match would leave invalid Lua behind: a quoted
     fallback ends at the first quote that is not escaped (lua_string), and no call is taken out of a
-    qualified name, also with whitespace after its dot (qualified).
+    qualified name, nor out of a string or comment, which is decided on Lua tokens
+    (left_as_written, lua_tokens).
     """
-    # Whether the call a rule matched is the member part of a qualified name (`Other.tr(...)`,
-    # `Other. tr(...)`, `obj:tr(...)`), read off the Lua token before it, skipping whitespace and,
-    # when the call starts a line, the line comments of the lines above (a comment cannot end before
-    # code on its own line). Replacing such a call would leave `Other."..."` behind. The two dots of a
-    # concatenation are no such token. A long string or block comment inside one of those lines is
-    # taken out first; one spanning several lines is not modelled.
-    def qualified(m):
-        before = m.string[:m.start()]
-        head, newline, line = before.rpartition("\n")
-        if not line.strip():
-            before = head
-            while True:
-                before = before.rstrip()
-                head, newline, line = before.rpartition("\n")
-                code = _strip_lua_comment(re.sub(r"(?:--)?\[(=*)\[.*?\]\1\]", " ", line))
-                if code == line:
-                    break
-                before = head + newline + code
-        before = before.rstrip()
-        return before.endswith(":") or (before.endswith(".") and not before.endswith(".."))
+    # Whether the call a rule matched has to stay as written, decided on Lua tokens:
+    # - it starts inside a string or a comment, so it is text, not a call; replacing it would put the
+    #   tag's quotes into the string;
+    # - it is the member part of a qualified name (`Other.tr(...)`, `Other. tr(...)`, `obj:tr(...)`):
+    #   the last Lua token before it, past white space and comments, is a '.' or ':'. Replacing it
+    #   would leave `Other."..."` behind. A concatenation's '..', a label's '::' and a number such as
+    #   `1.` are tokens of their own.
+    # The text a rule works on is tokenized once, at its first match, and only when a rule matches.
+    tokens = {"text": None}
+
+    def left_as_written(m):
+        if tokens["text"] is not m.string:
+            ends, member, text_starts, text_ends = [], [], [], []
+            for kind, start, end in lua_tokens(m.string):
+                if kind in ("string", "comment"):
+                    text_starts.append(start)
+                    text_ends.append(end)
+                if kind not in ("space", "comment"):
+                    ends.append(end)
+                    member.append(kind == "symbol" and m.string[start:end] in (".", ":"))
+            tokens.update(text=m.string, ends=ends, member=member, text_starts=text_starts, text_ends=text_ends)
+        pos = m.start()
+        j = bisect.bisect_right(tokens["text_starts"], pos) - 1
+        if j >= 0 and pos < tokens["text_ends"][j]:
+            return True
+        i = bisect.bisect_right(tokens["ends"], pos) - 1
+        return i >= 0 and tokens["member"][i]
 
     # A quoted Lua string as the rules below read it: the quote, then its text up to the same quote that no
     # backslash escapes. Stopping at an escaped one would leave the rest of a fallback such as
@@ -375,9 +449,16 @@ def precompile_i18n(content: str, file_name: str) -> str:
     def lua_string(quote_group):
         return r'(["\'])((?:\\.|(?!\%d)[^\\\n])*)\%d' % (quote_group, quote_group)
 
+    # A tag's fallback carries its quotes without a backslash, because the resolving pass escapes what it
+    # inserts. While the rules run, a double quote in a fallback is held as a character the source does not
+    # contain, so that every tag stays a valid Lua string for the token lookups of the later rules. It is
+    # put back before the text is returned.
+    held_quote = next(chr(c) for c in range(1, 0x110000) if chr(c) not in content and chr(c) not in '\t\n\r')
+
     def encode_fallback(s):
         # The quotes without their backslash: the resolving pass escapes what it inserts.
         s = re.sub(r'\\(.)', lambda m: m.group(1) if m.group(1) in '"\'' else m.group(0), s)
+        s = s.replace('"', held_quote)
         return s.replace('|', '__PIPE__').replace(')', '__RPAREN__').replace('(', '__LPAREN__').replace(',', '__COMMA__').replace('@', '__AT__')
 
     # 1. Find pageT / Common.pageT prefix
@@ -424,7 +505,7 @@ def precompile_i18n(content: str, file_name: str) -> str:
         # shipped as written and showed its English fallback in every locale.
         pattern = r'(?<![\w.])(?:pageText|t)\s*\(\s*(?:(?:[a-zA-Z0-9_.]+\s+and\s+)?(?:[a-zA-Z0-9_.]+\.)?i18n|nil)\s*,\s*["\']([^"\']+)["\'](?:\s*,\s*(["\'])(.*?)\2)?\s*\)'
         def sub_pagetext(m):
-            if qualified(m):
+            if left_as_written(m):
                 return m.group(0)
             key = m.group(1)
             # A fallback that is itself a marker is not carried inside this one: the resolver
@@ -524,7 +605,7 @@ def precompile_i18n(content: str, file_name: str) -> str:
     # Pattern: tr and tr("key") or "fallback"
     pattern_tr_or = r'(?<!\w)tr\s+and\s+tr\s*\(\s*["\']([^"\']+)["\']\s*\)\s*or\s*' + lua_string(2)
     def sub_tr_or(m):
-        if qualified(m):
+        if left_as_written(m):
             return m.group(0)
         key = m.group(1)
         fallback = encode_fallback(m.group(3))
@@ -534,7 +615,7 @@ def precompile_i18n(content: str, file_name: str) -> str:
     # Pattern: tr("key", "fallback")
     pattern_tr_call = r'(?<!\w)tr\s*\(\s*["\']([a-zA-Z0-9_]+\.[a-zA-Z0-9_\.]+)["\']\s*,\s*(["\'])(.*?)\2\s*\)'
     def sub_tr_call(m):
-        if qualified(m):
+        if left_as_written(m):
             return m.group(0)
         key = m.group(1)
         fallback = encode_fallback(m.group(3))
@@ -551,7 +632,7 @@ def precompile_i18n(content: str, file_name: str) -> str:
 
     if file_name == "runtime.lua":
         content = re.sub(r'self\.statusLine\s+or\s+["\']Please wait\.\.\.["\']', r'self.statusLine or "@i18n(widgets.dashboard.please_wait_for_telemetry)@"', content)
-    return content
+    return content.replace(held_quote, '"')
 
 
 class RadioDetector:

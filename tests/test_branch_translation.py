@@ -232,9 +232,108 @@ class BranchTranslationTests(unittest.TestCase):
             (r'x = tr and tr("app.dialogs.save") or "Say \"yes\""', 'x = "Speichern?"'),
         ))
 
+    def test_a_qualified_call_behind_a_comment_or_a_string(self):
+        # Decided on Lua tokens: a block comment between the qualifier and the call is no token, and
+        # neither a long string over several lines nor a quoted bracket hides a qualifier or makes one.
+        opening, closing = "[" + "[", "]" + "]"  # a level-0 long bracket
+        call = 'tr("app.dialogs.save", "Save changes?")'
+        for line in ('return Other. --' + opening + 'note' + closing + ' ' + call,
+                     'return obj: --[=[note]=] ' + call,
+                     'return Other.\n  --' + opening + ' a\n  b ' + closing + '\n  ' + call,
+                     'return Other. --' + opening + 'n' + closing + ' tr and tr("app.dialogs.save") or "Save changes?"'):
+            with self.subTest(line=line):
+                self.assertEqual(self.translate(line), line)
+        line = PAGE_T + 'return Common. --' + opening + 'n' + closing + ' t(i18n, "title", "Title")'
+        self.assertEqual(self.translate(line), line)
+
+    def test_a_call_after_a_tag_with_a_quote_in_its_fallback(self):
+        # The rules run one after another, and a tag keeps its fallback's quotes unescaped. Read as Lua,
+        # that quote would open a string, hide what follows, and decide the next call wrongly.
+        first = 'x = {tr and tr("app.dialogs.save") or "Say \\"yes", '
+        self.assertEqual(self.translate(first + 'Other.\ntr("app.dialogs.save", "Save changes?")}'),
+                         'x = {"Speichern?", Other.\ntr("app.dialogs.save", "Save changes?")}')
+        self.assertEqual(self.translate(first + 'tr("app.dialogs.save", "Save changes?")}'),
+                         'x = {"Speichern?", "Speichern?"}')
+        # Also with a key no table has, which shows the fallback as written.
+        self.assertEqual(self.translate('return {tr and tr("missing(key") or \'Say "yes\', '
+                                        'tr("app.dialogs.save", "Save changes?")}'),
+                         'return {"Say \\"yes", "Speichern?"}')
+        # A source string that merely looks like a tag is an ordinary string.
+        self.assertEqual(self.translate('return "@i18n(" .. tr("app.dialogs.save", "Save changes?") .. ")@"'),
+                         'return "@i18n(" .. "Speichern?" .. ")@"')
+        line = 'local x = "@i18n(" .. [=[)@" --' + "[" + '[ ]=]\nreturn '
+        self.assertEqual(self.translate(line + 'tr("app.dialogs.save", "Save changes?")'), line + '"Speichern?"')
+
+    def test_a_call_inside_a_string_or_comment_stays_as_written(self):
+        # Text, not a call: replacing it would put the tag's quotes into the string.
+        opening, closing = "[" + "[", "]" + "]"  # a level-0 long bracket
+        for line in ('local label = "Other.tr(\'app.dialogs.save\', \'Save changes?\')"',
+                     'local label = "tr(\'app.dialogs.save\', \'Save changes?\')"',
+                     "local label = 'tr(\"app.dialogs.save\", \"Save changes?\")'",
+                     'local label = ' + opening + ' tr("app.dialogs.save", "Save changes?") ' + closing,
+                     'x = 1 -- tr("app.dialogs.save", "Save changes?")',
+                     'x = 1 --' + opening + ' tr and tr("app.dialogs.save") or "Save changes?" ' + closing,
+                     PAGE_T + "x = 'see t(i18n, \"title\", \"Title\")'"):
+            with self.subTest(line=line):
+                self.assertEqual(self.translate(line), line)
+
+    def test_a_call_after_a_string_or_comment_that_holds_a_dot(self):
+        # The other direction: a '.' or ':' inside a string or comment is no qualifier, so the call is
+        # translated, also when a long string spans lines or a short one is continued.
+        opening, closing = "[" + "[", "]" + "]"  # a level-0 long bracket
+        call = 'tr("app.dialogs.save", "Save changes?")'
+        for prefix in ('x = ' + opening + ' a.\n-- b' + closing + ' ..\n  ',
+                       'local x = "' + opening + '" .. ' + "'" + closing + "'" + ' .. -- note.\n  ',
+                       'local x = "foo\\\n.--bar" ..\n  ',
+                       'local x = "a\\z\n  .--b" ..\n  ',
+                       "local x = 'it\\'s.' .. -- note :\n  ",
+                       'x = f(...) .. ',
+                       'x = 0x1p-2 .. 1. .. '):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(self.translate(prefix + call), prefix + '"Speichern?"')
+
     def test_a_source_without_translations_is_left_as_it_is(self):
         source = 'local M = {}\nfunction M.t(a) return a end\nlocal at = format("x", "y")\nreturn M\n'
         self.assertEqual(self.translate(source), source)
+
+
+class LuaTokensTests(unittest.TestCase):
+    def significant(self, text):
+        return [(kind, text[start:end]) for kind, start, end in updater.lua_tokens(text)
+                if kind not in ("space", "comment")]
+
+    def test_the_spans_cover_the_text_without_gaps(self):
+        opening, closing = "[" + "[", "]" + "]"
+        text = ('#!/usr/bin/lua\nlocal a = { b = "x\\"y", c = ' + "'z'" + ' } -- end\n'
+                '--' + opening + ' block\n' + closing + ' s = ' + opening + 'long ]=] ' + closing + '\n'
+                '::top:: a.b:c(1.5e+3, 0xFFp-1, ...) .. "open\nx = "a\\z\n  b" --[==[ x ]=] ]==]')
+        position = 0
+        for _kind, start, end in updater.lua_tokens(text):
+            self.assertEqual(start, position)
+            self.assertGreater(end, start)
+            position = end
+        self.assertEqual(position, len(text))
+
+    def test_the_kinds_of_tokens(self):
+        opening, closing = "[" + "[", "]" + "]"
+        self.assertEqual(self.significant('a.b:c::d..e...f'), [
+            ("name", "a"), ("symbol", "."), ("name", "b"), ("symbol", ":"), ("name", "c"),
+            ("symbol", "::"), ("name", "d"), ("symbol", ".."), ("name", "e"), ("symbol", "..."), ("name", "f")])
+        self.assertEqual(self.significant('1. .5 0x1p-2 1e+5 3..x'), [
+            ("number", "1."), ("number", ".5"), ("number", "0x1p-2"), ("number", "1e+5"), ("number", "3.."),
+            ("name", "x")])
+        self.assertEqual(self.significant('x = [==[ ' + closing + ' ]=] ]==] .. --[ line\n y'), [
+            ("name", "x"), ("symbol", "="), ("string", "[==[ " + closing + " ]=] ]==]"), ("symbol", ".."), ("name", "y")])
+        self.assertEqual(self.significant('--[==[ a\n' + closing + ' ]==] z'), [("name", "z")])
+        self.assertEqual(self.significant('s = "a\\\r\nb" t = "c\\z\r\n   d" u'), [
+            ("name", "s"), ("symbol", "="), ("string", '"a\\\r\nb"'), ("name", "t"), ("symbol", "="),
+            ("string", '"c\\z\r\n   d"'), ("name", "u")])
+        self.assertEqual(self.significant('"open\nx --' + opening + ' unfinished'), [("string", '"open'), ("name", "x")])
+        self.assertEqual(self.significant('[' + '=[ unfinished'), [("string", "[=[ unfinished")])
+        self.assertEqual(self.significant('\ufeff#!/usr/bin/lua --' + opening + '\nx'), [("name", "x")])
+        self.assertEqual(self.significant('"@i18n(" .. f(x) .. ")@"'), [
+            ("string", '"@i18n("'), ("symbol", ".."), ("name", "f"), ("symbol", "("), ("name", "x"),
+            ("symbol", ")"), ("symbol", ".."), ("string", '")@"')])
 
 
 if __name__ == "__main__":

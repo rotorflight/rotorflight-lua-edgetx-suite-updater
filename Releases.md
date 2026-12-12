@@ -1,6 +1,10 @@
 # 1.0.3
 
-- (in progress)
+- Branch installs (for example `Branch: master`) stage the suite the way its packager does: the same translation rules, a translation call inside a string, a comment or a qualified name such as `Other.tr(...)` is left as written, and only the chosen language's sound pack is staged. The staged Lua therefore stays valid.
+- Installing a package that is older than the installed one removes the leftovers it does not carry: the suite's scripts and widgets, matched regardless of letter case and folder spelling. The cleanup stops when a folder cannot be read.
+- The version list opens on the newest release, not on a branch.
+- The window title and the log show the updater's version, taken from the build. `--version` prints it from a source run or the Linux build.
+- At start, the updater tells you when a newer updater release is available. It reads the ten most recent releases once and shows a note under the title that opens the release page.
 
 # 1.0.2
 

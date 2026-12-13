@@ -6,6 +6,7 @@ A desktop utility to download, install, and update the Rotorflight Lua suite for
 
 import array
 import bisect
+import errno
 import os
 import sys
 import json
@@ -370,6 +371,81 @@ CARD_INCOMPLETE = ("The suite on the card is now incomplete and may not start on
                    "Run the install again before you fly.")
 CARD_NEW_COMPLETE = ("The new suite is complete on the card, but some files of the previous one "
                      "may be left beside it.")
+
+
+# The cluster size assumed where the card's own cannot be read: the usual FAT32 one of an SDHC card.
+DEFAULT_CLUSTER_SIZE = 32 * 1024
+
+
+def card_cluster_size(path: str) -> Optional[int]:
+    """The allocation unit of the file system that holds `path`, or None where it cannot be read.
+
+    On Windows the volume is looked up from the path itself, so a card mounted into a folder of
+    another drive answers for the card, not for that drive.
+    """
+    try:
+        if os.name == "nt":
+            import ctypes
+            volume = ctypes.create_unicode_buffer(1024)
+            if not ctypes.windll.kernel32.GetVolumePathNameW(os.path.abspath(path), volume, len(volume)):
+                return None
+            sectors, sector_size, free_clusters, total_clusters = (ctypes.c_ulong() for _ in range(4))
+            if ctypes.windll.kernel32.GetDiskFreeSpaceW(
+                    volume.value, ctypes.byref(sectors), ctypes.byref(sector_size),
+                    ctypes.byref(free_clusters), ctypes.byref(total_clusters)):
+                size = sectors.value * sector_size.value
+                return size or None
+            return None
+        stat = os.statvfs(path)
+        return stat.f_frsize or stat.f_bsize or None
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def _directory_entries(name: str) -> int:
+    """32-byte directory entries a name takes: FAT (a short entry plus long-name entries of 13
+    characters) or exFAT (two entries plus name entries of 15 characters), whichever is more.
+    Both count UTF-16 units, so a character outside the basic plane counts twice."""
+    units = len(name.encode("utf-16-le", "surrogatepass")) // 2
+    return max(1 + -(-units // 13), 2 + -(-units // 15))
+
+
+def space_needed_on_card(stage_dir: str, cluster: int) -> int:
+    """Bytes the staged package takes on a card with this cluster size.
+
+    Every file takes whole clusters, and every folder the clusters its directory entries fill, so
+    many small files with long names need far more than their data. A folder that cannot be read
+    raises rather than making the figure too small.
+    """
+    def unreadable(error):
+        raise error
+
+    total = 0
+    for root, dirs, files in os.walk(stage_dir, onerror=unreadable):
+        entries = 2 + sum(_directory_entries(name) for name in dirs + files)  # with "." and ".."
+        total += max(1, -(-entries * 32 // cluster)) * cluster
+        for name in files:
+            size = os.path.getsize(os.path.join(root, name))
+            total += -(-size // cluster) * cluster
+    return total
+
+
+def is_disk_full(error: BaseException) -> bool:
+    """Whether an error is a full file system; Windows reports one of its two codes as EINVAL."""
+    return getattr(error, "errno", None) == errno.ENOSPC or getattr(error, "winerror", None) in (39, 112)
+
+
+def card_space_message(stage_dir: str, target_root: str, log=lambda _message: None) -> str:
+    """What the pilot is told when the copy onto the card ran out of space."""
+    cluster = card_cluster_size(target_root)
+    measured = cluster is not None
+    needed = space_needed_on_card(stage_dir, cluster or DEFAULT_CLUSTER_SIZE)
+    mb = -(-needed // (1024 * 1024))
+    log(f"Space this package needs on the card: {mb} MB "
+        f"({'cluster size ' + str(cluster) if measured else 'cluster size unknown, assumed ' + str(DEFAULT_CLUSTER_SIZE)} bytes).")
+    return (f"This install needs about {mb} MB of free space on the card, because the new version is "
+            "copied next to the installed one before it replaces it. Free up that much space, then "
+            "install again.")
 
 
 class InstallClosed(Exception):
@@ -1622,6 +1698,8 @@ class RFSuiteUpdaterApp:
         import tempfile
         temp_dir = None
         staging = None
+        stage_out_dir = None
+        copying_to_card = False  # the full-card advice is for a failure of this copy only
         show_result = None
         # What a failure, or closing the window, means for the card (read by _on_close):
         # "preparing" leaves the installed suite as it was, "replacing" leaves it incomplete,
@@ -1695,7 +1773,9 @@ class RFSuiteUpdaterApp:
             # Step 5: Copy the package onto the card beside the installed suite, which stays complete.
             self.log(f"Copying files to the card: {target_root}")
             staging = os.path.join(target_root, CARD_STAGING_FOLDER)  # known before the copy, for the cleanup
+            copying_to_card = True
             stage_on_card(stage_out_dir, target_root, self._merge_copy_tree, self.log)
+            copying_to_card = False
 
             # Step 6: Replace the installed suite's code with the staged package. Renames only, so
             # the time the card holds an incomplete suite is short. Not while a close question is
@@ -1729,6 +1809,11 @@ class RFSuiteUpdaterApp:
             if card_state:
                 self.log(card_state)
                 message = f"{message}\n\n{card_state}"
+            if copying_to_card and self.install_phase == "preparing" and is_disk_full(e):
+                try:
+                    message = f"{message}\n\n{card_space_message(stage_out_dir, target_root, self.log)}"
+                except Exception as space_error:  # a help only: it must not hide the cause
+                    self.log(f"Could not work out the space this package needs: {space_error}")
             show_result = lambda: messagebox.showerror("Installation Failed", message)
         finally:
             # A pulled card cannot be cleaned up; that must not replace the cause the pilot is shown.

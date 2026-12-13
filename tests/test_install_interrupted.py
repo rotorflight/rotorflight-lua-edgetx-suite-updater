@@ -155,6 +155,63 @@ class FakeCardInstallTests(unittest.TestCase):
         self.assertIn(updater.CARD_UNCHANGED, message)
         self.assertIsNone(self.host.install_phase)
 
+    def test_a_full_card_is_told_how_much_space_the_install_needs(self):
+        # 7 files and 9 folders in the staged package, each one cluster: 16 clusters of 1 MiB.
+        self.replace(updater, "card_cluster_size", lambda _path: 1024 * 1024)
+        self.fail_after(shutil, "copy2", 3, OSError(errno.ENOSPC, "No space left on device"))
+        self.install()
+        message = self.error_dialog()
+        self.assertIn("This install needs about 16 MB of free space on the card", message)
+        self.assertLess(message.index(updater.CARD_UNCHANGED), message.index("needs about"))
+        self.assertTrue(any("cluster size 1048576" in line for line in self.logs), self.logs)
+
+    def test_an_unknown_cluster_size_is_assumed_to_be_an_sd_cards(self):
+        self.replace(updater, "card_cluster_size", lambda _path: None)
+        self.fail_after(shutil, "copy2", 3, OSError(errno.ENOSPC, "No space left on device"))
+        self.install()
+        self.assertIn("needs about 1 MB", self.error_dialog())  # 16 clusters of 32 KiB
+        self.assertTrue(any("assumed 32768" in line for line in self.logs), self.logs)
+
+    def test_a_space_figure_that_cannot_be_worked_out_leaves_the_cause(self):
+        def refuse(*_args, **_kwargs):
+            raise OSError(errno.EIO, "unreadable")
+
+        calls = []
+
+        def refuse(*_args, **_kwargs):
+            calls.append(True)
+            raise OSError(errno.EIO, "unreadable")
+
+        self.replace(updater, "space_needed_on_card", refuse)
+        self.fail_after(shutil, "copy2", 3, OSError(errno.ENOSPC, "No space left on device"))
+        self.install()
+        self.assertEqual(calls, [True])
+        self.assertTrue(any("Could not work out the space" in line and "unreadable" in line
+                            for line in self.logs), self.logs)
+        message = self.error_dialog()
+        self.assertIn("No space left on device", message)
+        self.assertIn(updater.CARD_UNCHANGED, message)
+        self.assertNotIn("needs about", message)
+
+    def test_a_full_local_disk_before_the_card_copy_gets_no_card_advice(self):
+        def full(*_args, **_kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        # After the package is staged on the PC and before anything is copied to the card.
+        self.replace(updater, "drop_packaged_data", full)
+        files = self.install()
+        message = self.error_dialog()
+        self.assertIn("No space left on device", message)
+        self.assertNotIn("needs about", message)
+        self.assertEqual(files, self.INSTALLED)
+
+    @unittest.skipUnless(os.name == "nt", "Windows error codes")
+    def test_windows_handle_disk_full_also_gets_the_space_figure(self):
+        self.replace(updater, "card_cluster_size", lambda _path: 1024 * 1024)
+        self.fail_after(shutil, "copy2", 3, OSError(None, "The disk is full", None, 39))
+        self.install()
+        self.assertIn("needs about 16 MB", self.error_dialog())
+
     def test_a_card_pulled_during_the_copy_is_reported_with_its_own_cause(self):
         self.fail_after(shutil, "copy2", 2, OSError(errno.EIO, "Input/output error"))
         real_rmtree = shutil.rmtree
@@ -173,6 +230,7 @@ class FakeCardInstallTests(unittest.TestCase):
         self.assertEqual(files, self.INSTALLED)
         message = self.error_dialog()
         self.assertTrue(message.startswith("[Errno 5] Input/output error"), message)
+        self.assertNotIn("needs about", message)
         self.assertIn(updater.CARD_UNCHANGED, message)
 
     def test_a_failure_while_the_files_are_moved_into_place_says_the_suite_is_incomplete(self):
@@ -364,6 +422,78 @@ class MoveStagedIntoPlaceTests(unittest.TestCase):
                 "WIDGETS/rfsuite/main.lua": "new widget",
                 "SCRIPTS/TOOLS/rfsuite.lua": "new",
             })
+
+
+class CardSpaceTests(unittest.TestCase):
+    def test_every_file_and_folder_takes_whole_clusters(self):
+        with tempfile.TemporaryDirectory() as stage:
+            write(stage, "a.lua", "x")
+            write(stage, "b.lua", "x" * 40000)
+            self.assertEqual(updater.space_needed_on_card(stage, 32768), 32768 + 32768 + 2 * 32768)
+
+    def test_a_folder_of_long_names_takes_the_clusters_its_entries_fill(self):
+        with tempfile.TemporaryDirectory() as stage:
+            names = [("n%03d" % i) + "x" * 116 for i in range(253)]  # 120 characters each
+            for name in names:
+                write(stage, name, "x")
+            # FAT: 1 short + 10 long-name entries per file, plus "." and "..": 2785 entries of
+            # 32 bytes fill 22 clusters of 4 KiB; each file takes one more.
+            self.assertEqual(updater.space_needed_on_card(stage, 4096), 22 * 4096 + 253 * 4096)
+
+    def test_a_name_is_counted_in_utf16_units(self):
+        # 13 characters outside the basic plane are 26 UTF-16 units: FAT needs 1 + 2 entries.
+        self.assertEqual(updater._directory_entries("\U0001F681" * 13), 4)  # exFAT: 2 + 2
+        self.assertEqual(updater._directory_entries("a" * 13), 3)
+
+    def test_an_unreadable_folder_raises_instead_of_counting_less(self):
+        with tempfile.TemporaryDirectory() as stage:
+            write(stage, "sub/a.lua", "x")
+            real = os.scandir
+
+            def refuse(path="."):
+                if os.path.basename(str(path)) == "sub":
+                    raise PermissionError(errno.EACCES, "Permission denied")
+                return real(path)
+
+            os.scandir = refuse
+            try:
+                with self.assertRaises(PermissionError):
+                    updater.space_needed_on_card(stage, 4096)
+            finally:
+                os.scandir = real
+
+    @unittest.skipUnless(os.name == "nt", "Windows volume lookup")
+    def test_a_card_mounted_into_a_folder_answers_for_the_card(self):
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        asked = []
+        # A card mounted into a folder of another drive; the doubles below never touch the disk.
+        mount = os.path.join(tempfile.gettempdir(), "Cards", "Radio") + os.sep
+        target = os.path.join(mount, "SCRIPTS")
+
+        def volume_path(path, buffer, _length):
+            asked.append(("volume", path))
+            buffer.value = mount  # the card's own volume
+            return 1
+
+        def free_space(root, sectors, sector_size, _free, _total):
+            asked.append(("space", root))
+            sectors._obj.value, sector_size._obj.value = 64, 512  # 32 KiB clusters
+            return 1
+
+        for name, double in (("GetVolumePathNameW", volume_path), ("GetDiskFreeSpaceW", free_space)):
+            real = getattr(kernel32, name)
+            self.addCleanup(setattr, kernel32, name, real)
+            setattr(kernel32, name, double)
+        self.assertEqual(updater.card_cluster_size(target), 32768)
+        self.assertEqual(asked, [("volume", target), ("space", mount)])
+
+    def test_the_cluster_size_of_a_real_folder_is_read(self):
+        with tempfile.TemporaryDirectory() as folder:
+            size = updater.card_cluster_size(folder)
+        self.assertIsInstance(size, int)
+        self.assertGreaterEqual(size, 512)
+        self.assertEqual(size & (size - 1), 0)  # a power of two
 
 
 class CloseDuringInstallTests(unittest.TestCase):

@@ -574,16 +574,17 @@ class TypeConflictTests(unittest.TestCase):
         "SCRIPTS/RFSUITE/core/main.lua": "new core",
     }
 
-    def install(self, path, in_package, on_card):
+    def install(self, path, in_package, on_card, card_path=None):
         work = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, work, True)
         card = os.path.join(work, "card")
         for rel, text in self.BASE_CARD.items():
             write(card, rel, text)
+        card_path = card_path or path
         if on_card == "file":
-            write(card, path, "card file")
+            write(card, card_path, "card file")
         elif on_card == "folder":
-            write(card, path + "/inside.lua", "card folder")
+            write(card, card_path + "/inside.lua", "card folder")
         package = os.path.join(work, "package.zip")
         with zipfile.ZipFile(package, "w") as zf:
             for rel, text in self.BASE_PACKAGE.items():
@@ -635,6 +636,34 @@ class TypeConflictTests(unittest.TestCase):
                             at_path = {rel: text for rel, text in after.items()
                                        if rel == path or rel.startswith(path + "/")}
                             self.assertEqual(at_path, self.expected_at(path, in_package, on_card, inside))
+
+    def test_a_package_file_where_the_card_has_a_folder_the_install_removes_first(self):
+        for path in ("SCRIPTS/TOOLS/rfsuite", "SCRIPTS/TOOLS/rfsuite-core"):
+            with self.subTest(path=path):
+                (kind, message), _before, after = self.install(path, "file", "folder")
+                self.assertEqual(kind, "info", message)
+                self.assertEqual(after[path], "package file")
+                self.assertNotIn(path + "/inside.lua", after)
+                self.assertEqual(after["SCRIPTS/RFSUITE/core/main.lua"], "new core")
+
+    def test_a_folder_in_other_letter_case_counts_as_removed_only_where_the_removal_reaches_it(self):
+        path = card_path = "SCRIPTS/TOOLS/RFSUITE"
+        (kind, message), before, after = self.install(path, "file", "folder", card_path)
+        self.assertNotIn(updater.CARD_INCOMPLETE, message)
+        probe = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, probe, True)
+        open(os.path.join(probe, "a"), "w").close()
+        if os.path.exists(os.path.join(probe, "A")):  # the temporary folder the card is made in ignores case
+            # The card ignores case: remove_previous_code removes this folder under the suite's spelling.
+            self.assertEqual(kind, "info", message)
+            self.assertEqual(after[path], "package file")
+            self.assertNotIn(card_path + "/inside.lua", after)
+        else:
+            # The card is case-sensitive: the removal does not reach this folder, so the file is refused.
+            self.assertEqual(kind, "error", message)
+            self.assertIn(f"'{path}' where the card has a folder of that name", message)
+            self.assertIn(updater.CARD_UNCHANGED, message)
+            self.assertEqual(after, before)
 
     @staticmethod
     def expected_at(path, in_package, on_card, code_path):
@@ -738,16 +767,22 @@ class CardLockTests(unittest.TestCase):
             merge(src, dst)
             if os.path.basename(dst) == updater.CARD_STAGING_FOLDER:
                 staged.set()
-                b_done.wait(10)
+                b_done.wait()  # only the test lets A go, in its finally
 
         a = threading.Thread(target=self.install, args=(card_a, hold), name="A", daemon=True)
-        a.start()
-        self.assertTrue(staged.wait(10))
         b = threading.Thread(target=self.install, args=(card_b,), name="B", daemon=True)
-        b.start()
-        b.join(10)
-        b_done.set()
-        a.join(10)
+        a.start()
+        try:
+            self.assertTrue(staged.wait(10))
+            b.start()
+            b.join(10)
+            self.assertFalse(b.is_alive())  # B ran to its end while A was still holding its card
+            self.assertTrue(a.is_alive())
+        finally:
+            b_done.set()
+            a.join(10)
+            if b.ident is not None:
+                b.join(10)
         self.assertFalse(a.is_alive() or b.is_alive())
 
     def test_a_second_install_onto_the_same_card_is_refused_and_the_first_completes(self):
@@ -794,6 +829,8 @@ class CardLockTests(unittest.TestCase):
         if os.path.normcase("A") == os.path.normcase("a"):
             self.assertEqual(updater.card_lock_path(card.upper()), key)
         self.assertNotEqual(updater.card_lock_path(self.card("other")), key)
+        if os.altsep is None and os.sep != "\\":  # a backslash is part of a folder name here
+            self.assertNotEqual(updater.card_lock_path(card + "\\"), key)
 
     def assert_refused_as_unavailable(self, card, before):
         name = threading.current_thread().name

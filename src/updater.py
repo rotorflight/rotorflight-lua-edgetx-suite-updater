@@ -472,7 +472,7 @@ def card_lock_path(target_root: str) -> str:
     The user's id is part of the name where the system has one: in a shared temporary folder a
     lock file another account left behind could not be opened, and would refuse every install.
     """
-    key = os.path.normcase(os.path.abspath(target_root)).rstrip("\\/") or os.sep
+    key = os.path.normcase(os.path.abspath(target_root)).rstrip(os.sep + (os.altsep or "")) or os.sep
     digest = hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()[:16]
     user = f"{os.getuid()}-" if hasattr(os, "getuid") else ""
     return os.path.join(CARD_LOCK_DIR or tempfile.gettempdir(), f"rfsuite-updater-{user}{digest}.lock")
@@ -577,11 +577,20 @@ def type_conflict(staging: str, target_root: str) -> Optional[tuple]:
     staged folder onto a file, or None.
 
     Walks the staged tree the way move_staged_into_place moves it and asks the card for each place,
-    so it runs before the installed suite is touched. A staged folder whose place is a folder that
-    remove_previous_code empties first is moved whole and is not looked into. A place that cannot be
-    read raises.
+    so it runs before the installed suite is touched. A place that is a folder remove_previous_code
+    removes first is free when the move reaches it: a staged folder there is moved whole and not
+    looked into, a staged file is no conflict. A place that cannot be read raises.
     """
-    emptied = {tuple(part.lower() for part in parts) for parts in REMOVED_CODE_FOLDERS}
+    def removed_first(rel: tuple) -> bool:
+        """Whether rel is, on this card, the folder remove_previous_code removes under its own name."""
+        for parts in REMOVED_CODE_FOLDERS:
+            if tuple(part.lower() for part in parts) != tuple(part.lower() for part in rel):
+                continue
+            removed = os.path.join(target_root, *parts)
+            if not os.path.isdir(removed):
+                return False
+            return tuple(rel) == parts or os.path.samefile(removed, os.path.join(target_root, *rel))
+        return False
 
     def kind(path: str) -> Optional[str]:
         try:
@@ -593,12 +602,12 @@ def type_conflict(staging: str, target_root: str) -> Optional[tuple]:
         on_card = kind(os.path.join(target_root, *rel))
         if on_card is None:
             return None  # moved whole, nothing in the way
+        if on_card == "folder" and removed_first(rel):
+            return None
         staged = os.path.join(staging, *rel)
         if kind(staged) == "folder":
             if on_card != "folder":
                 return "/".join(rel), on_card
-            if tuple(part.lower() for part in rel) in emptied:
-                return None
             for name in os.listdir(staged):
                 found = walk(rel + (name,))
                 if found:

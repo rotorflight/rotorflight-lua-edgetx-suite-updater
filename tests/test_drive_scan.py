@@ -140,6 +140,44 @@ class ScanLinuxMountsTest(unittest.TestCase):
         found = Detector.scan_linux_mounts(bases=(self.mnt, removable), mounts_text="")
         self.assertEqual([f[0] for f in found], [card])
 
+    def link(self, target, path):
+        try:
+            os.symlink(target, path, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("symbolic links cannot be made here")
+
+    def test_a_base_reached_through_a_link_below_another_base_is_not_scanned(self):
+        # /mnt/chromeos as a link to a backup disk: its "removable" folder is not a Chromebook's.
+        backups = os.path.join(self.tmp, "backups")
+        make_card(os.path.join(backups, "removable", "COPY"))
+        self.link(backups, os.path.join(self.mnt, "chromeos"))
+        removable = os.path.join(self.mnt, "chromeos", "removable")
+        found = Detector.scan_linux_mounts(bases=(self.media, self.mnt, removable), mounts_text="")
+        self.assertEqual(found, [])
+
+    def test_a_base_that_is_itself_a_link_below_another_base_is_not_scanned(self):
+        backups = os.path.join(self.tmp, "backups")
+        make_card(os.path.join(backups, "COPY"))
+        os.makedirs(os.path.join(self.mnt, "chromeos"))
+        removable = os.path.join(self.mnt, "chromeos", "removable")
+        self.link(backups, removable)
+        found = Detector.scan_linux_mounts(bases=(self.mnt, removable), mounts_text="")
+        self.assertEqual(found, [])
+
+    def test_an_outer_base_that_is_a_link_is_still_scanned(self):
+        # Some systems link /media and /mnt to folders elsewhere; those are still the places to look.
+        real_mnt = os.path.join(self.tmp, "var", "mnt")
+        card = os.path.join(real_mnt, "TX16S")
+        make_card(card)
+        chromebook_card = os.path.join(real_mnt, "chromeos", "removable", "TX15")
+        make_card(chromebook_card)
+        linked_mnt = os.path.join(self.tmp, "linked_mnt")
+        self.link(real_mnt, linked_mnt)
+        removable = os.path.join(linked_mnt, "chromeos", "removable")
+        found = Detector.scan_linux_mounts(bases=(linked_mnt, removable), mounts_text="")
+        self.assertEqual(sorted(f[0] for f in found),
+                         sorted([os.path.join(linked_mnt, "TX16S"), os.path.join(removable, "TX15")]))
+
     def test_an_unreadable_folder_is_skipped(self):
         card = os.path.join(self.media, "pilot", "TX16S")
         make_card(card)

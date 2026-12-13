@@ -918,7 +918,25 @@ class RadioDetector:
             # A card, or a folder on it, reached again from a base nested in another base.
             return any(path == f[0] or path.startswith(f[0].rstrip(os.sep) + os.sep) for f in found)
 
+        def linked_below_outer_base(base: str) -> bool:
+            # A base inside another base (/mnt/chromeos/removable in /mnt) is reached only the way the
+            # walk would reach it: through no symbolic link below the outer base. The outer base itself
+            # may be a link (some systems link /media or /mnt elsewhere).
+            for outer in bases:
+                outer = outer.rstrip(os.sep)
+                if not outer or not base.startswith(outer + os.sep):
+                    continue
+                path = outer
+                for part in base[len(outer) + 1:].split(os.sep):
+                    if part:
+                        path = os.path.join(path, part)
+                        if os.path.islink(path):
+                            return True
+            return False
+
         for base in bases:
+            if linked_below_outer_base(base):
+                continue
             pending = [(base, 0)]
             while pending:
                 path, level = pending.pop()

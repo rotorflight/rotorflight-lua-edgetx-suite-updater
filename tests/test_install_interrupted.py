@@ -619,6 +619,25 @@ class TypeConflictTests(unittest.TestCase):
                         else:
                             self.assertEqual(kind, "info", message)
                             self.assertEqual(after["SCRIPTS/RFSUITE/core/main.lua"], "new core")
+                            at_path = {rel: text for rel, text in after.items()
+                                       if rel == path or rel.startswith(path + "/")}
+                            self.assertEqual(at_path, self.expected_at(path, in_package, on_card, inside))
+
+    @staticmethod
+    def expected_at(path, in_package, on_card, code_path):
+        """What a successful install leaves at `path`, written down before the test was run."""
+        if in_package == "file":
+            return {path: "package file"}
+        if in_package == "folder":
+            return {path + "/inside.lua": "package folder"}
+        if path == code_path:
+            return {}  # removed with the old code folder
+        if on_card == "file":
+            return {path: "card file"}
+        if on_card == "folder":
+            return {path + "/inside.lua": "card folder"}
+        return {}
+
     def test_a_file_where_the_card_should_have_the_code_folder_is_refused(self):
         # The exemption for the folders the install empties holds only where the card has a folder.
         self.BASE_CARD = {k: v for k, v in self.BASE_CARD.items() if not k.startswith("SCRIPTS/RFSUITE/core/")}

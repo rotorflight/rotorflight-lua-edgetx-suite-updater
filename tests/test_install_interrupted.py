@@ -532,6 +532,109 @@ class CardSpaceTests(unittest.TestCase):
         self.assertEqual(size & (size - 1), 0)  # a power of two
 
 
+class TypeConflictTests(unittest.TestCase):
+    """A package file where the card has a folder, or a package folder where the card has a file."""
+
+    BASE_CARD = {
+        "SCRIPTS/TOOLS/rfsuite.lua": "old entry",
+        "SCRIPTS/RFSUITE/core/main.lua": "old core",
+        "WIDGETS/rfsuite/main.lua": "old widget",
+    }
+    BASE_PACKAGE = {
+        "SCRIPTS/TOOLS/rfsuite.lua": "new entry",
+        "SCRIPTS/RFSUITE/core/main.lua": "new core",
+    }
+
+    def install(self, path, in_package, on_card):
+        work = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, work, True)
+        card = os.path.join(work, "card")
+        for rel, text in self.BASE_CARD.items():
+            write(card, rel, text)
+        if on_card == "file":
+            write(card, path, "card file")
+        elif on_card == "folder":
+            write(card, path + "/inside.lua", "card folder")
+        package = os.path.join(work, "package.zip")
+        with zipfile.ZipFile(package, "w") as zf:
+            for rel, text in self.BASE_PACKAGE.items():
+                zf.writestr(rel, text)
+            if in_package == "file":
+                zf.writestr(path, "package file")
+            elif in_package == "folder":
+                zf.writestr(path + "/inside.lua", "package folder")
+        before = snapshot(card)
+        shown = []
+        dialogs = types.SimpleNamespace(showerror=lambda _t, m: shown.append(("error", m)),
+                                        showinfo=lambda _t, m: shown.append(("info", m)))
+        real = updater.messagebox
+        updater.messagebox = dialogs
+        self.addCleanup(setattr, updater, "messagebox", real)
+        queued = []
+        host = types.SimpleNamespace(
+            install_gate=threading.Lock(), install_closing=False, log=lambda _m: None,
+            set_status=lambda _t, is_error=False: None,
+            root=types.SimpleNamespace(after=lambda _ms, fn=None: queued.append(fn)),
+            progress_bar=types.SimpleNamespace(stop=lambda: None),
+            install_btn=types.SimpleNamespace(configure=lambda **_kw: None),
+            _check_installed_version=lambda _root: None)
+        host._merge_copy_tree = types.MethodType(updater.RFSuiteUpdaterApp._merge_copy_tree, host)
+        host._install_finished = types.MethodType(updater.RFSuiteUpdaterApp._install_finished, host)
+        updater.RFSuiteUpdaterApp._run_installer_worker(host, card, None, package, False, "en")
+        for callback in queued:
+            callback()
+        self.assertEqual(len(shown), 1, shown)
+        return shown[0], before, snapshot(card)
+
+    def test_every_combination_installs_or_is_refused_with_the_suite_unchanged(self):
+        outside, inside = "WIDGETS/w", "SCRIPTS/RFSUITE/core/x"
+        refused = {(outside, "file", "folder"), (outside, "folder", "file")}
+        for path in (outside, inside):
+            for in_package in (None, "file", "folder"):
+                for on_card in (None, "file", "folder"):
+                    with self.subTest(path=path, in_package=in_package, on_card=on_card):
+                        (kind, message), before, after = self.install(path, in_package, on_card)
+                        self.assertNotIn(updater.CARD_INCOMPLETE, message)
+                        if (path, in_package, on_card) in refused:
+                            self.assertEqual(kind, "error", message)
+                            self.assertIn(f"'{path}' where the card has a {on_card} of that name", message)
+                            self.assertIn(updater.CARD_UNCHANGED, message)
+                            self.assertEqual(after, before)
+                        else:
+                            self.assertEqual(kind, "info", message)
+                            self.assertEqual(after["SCRIPTS/RFSUITE/core/main.lua"], "new core")
+
+    def test_a_file_where_the_card_should_have_the_code_folder_is_refused(self):
+        # The exemption for the folders the install empties holds only where the card has a folder.
+        self.BASE_CARD = {k: v for k, v in self.BASE_CARD.items() if not k.startswith("SCRIPTS/RFSUITE/core/")}
+        self.BASE_CARD["SCRIPTS/RFSUITE/core"] = "a file"
+        (kind, message), before, after = self.install("WIDGETS/w", None, None)
+        self.assertEqual(kind, "error", message)
+        self.assertIn("folder 'SCRIPTS/RFSUITE/core' where the card has a file", message)
+        self.assertIn(updater.CARD_UNCHANGED, message)
+        self.assertEqual(after, before)
+
+    def test_a_place_that_cannot_be_read_stops_the_check(self):
+        work = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, work, True)
+        card, staging = os.path.join(work, "card"), os.path.join(work, "card", updater.CARD_STAGING_FOLDER)
+        write(card, "WIDGETS/rfsuite/main.lua", "x")
+        write(staging, "WIDGETS/rfsuite/main.lua", "x")
+        real = os.lstat
+
+        def unreadable(path, *args, **kwargs):
+            if os.path.normcase(str(path)) == os.path.normcase(os.path.join(card, "WIDGETS", "rfsuite")):
+                raise OSError(errno.EIO, "Input/output error")
+            return real(path, *args, **kwargs)
+
+        os.lstat = unreadable
+        try:
+            with self.assertRaises(OSError):
+                updater.type_conflict(staging, card)
+        finally:
+            os.lstat = real
+
+
 class StagingAliasTests(unittest.TestCase):
     def setUp(self):
         self.card = tempfile.mkdtemp()

@@ -12,6 +12,7 @@ import sys
 import json
 import hashlib
 import shutil
+from stat import S_ISDIR
 import zipfile
 import threading
 import platform
@@ -294,13 +295,17 @@ def write_build_identity(stage_dir: str, staging_core: str, version: str) -> str
     return identity
 
 
+# The folders remove_previous_code empties before the new package is moved into place.
+REMOVED_CODE_FOLDERS = CODE_FOLDERS + (("SCRIPTS", "TOOLS", "rfsuite"),)
+
+
 def remove_previous_code(target_root: str, log=lambda _message: None) -> None:
     """Removes the suite's code from a card, in every layout, and leaves the pilot's data alone.
 
     A folder that cannot be removed raises: new files merged into a partly removed one would run
     beside the previous version's.
     """
-    for parts in CODE_FOLDERS + (("SCRIPTS", "TOOLS", "rfsuite"),):
+    for parts in REMOVED_CODE_FOLDERS:
         folder = os.path.join(target_root, *parts)
         if os.path.isdir(folder):
             log(f"Cleaning previous installation in {'/'.join(parts)}...")
@@ -474,7 +479,54 @@ def stage_on_card(stage_dir: str, target_root: str, copy_tree, log=lambda _messa
         raise ValueError(f"The package has an entry '{name}' at its top level that is the same, on this card, "
                          f"as '{CARD_STAGING_FOLDER}', the folder this installer uses for its own copy. Remove "
                          "that entry from the package, then install again.")
+    conflict = type_conflict(staging, target_root)
+    if conflict is not None:
+        path, on_card = conflict
+        in_package = "folder" if on_card == "file" else "file"
+        raise ValueError(f"The package has a {in_package} '{path}' where the card has a {on_card} of that name. "
+                         "Remove or rename it in the package, then install again.")
     return staging
+
+
+def type_conflict(staging: str, target_root: str) -> Optional[tuple]:
+    """(path, "file" or "folder" on the card) where the move would put a staged file onto a folder or a
+    staged folder onto a file, or None.
+
+    Walks the staged tree the way move_staged_into_place moves it and asks the card for each place,
+    so it runs before the installed suite is touched. A staged folder whose place is a folder that
+    remove_previous_code empties first is moved whole and is not looked into. A place that cannot be
+    read raises.
+    """
+    emptied = {tuple(part.lower() for part in parts) for parts in REMOVED_CODE_FOLDERS}
+
+    def kind(path: str) -> Optional[str]:
+        try:
+            return "folder" if S_ISDIR(os.lstat(path).st_mode) else "file"
+        except FileNotFoundError:
+            return None
+
+    def walk(rel: tuple) -> Optional[tuple]:
+        on_card = kind(os.path.join(target_root, *rel))
+        if on_card is None:
+            return None  # moved whole, nothing in the way
+        staged = os.path.join(staging, *rel)
+        if kind(staged) == "folder":
+            if on_card != "folder":
+                return "/".join(rel), on_card
+            if tuple(part.lower() for part in rel) in emptied:
+                return None
+            for name in os.listdir(staged):
+                found = walk(rel + (name,))
+                if found:
+                    return found
+            return None
+        return ("/".join(rel), on_card) if on_card == "folder" else None
+
+    for name in os.listdir(staging):
+        found = walk((name,))
+        if found:
+            return found
+    return None
 
 
 def entry_that_is_the_staging_folder(staging: str, target_root: str) -> Optional[str]:

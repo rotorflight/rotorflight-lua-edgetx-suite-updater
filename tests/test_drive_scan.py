@@ -199,6 +199,60 @@ class ScanLinuxMountsTest(unittest.TestCase):
         found = Detector.scan_linux_mounts(bases=(linked, self.mnt, removable), mounts_text="")
         self.assertEqual([f[0] for f in found], [os.path.join(linked, "chromeos")])
 
+    def scan_looked_at(self, bases, mounts_text):
+        """The scan's result, and every folder it listed or took for a possible card."""
+        looked_at = []
+        real_scandir = os.scandir
+        real_probe = Detector.is_likely_radio_root
+
+        def listing(path):
+            looked_at.append(os.fspath(path))
+            return real_scandir(path)
+
+        def probing(path):
+            looked_at.append(path)
+            return real_probe(path)
+
+        with mock.patch.object(updater.os, "scandir", listing), \
+                mock.patch.object(Detector, "is_likely_radio_root", staticmethod(probing)):
+            found = Detector.scan_linux_mounts(bases=bases, mounts_text=mounts_text)
+        return [f[0] for f in found], looked_at
+
+    def linked_share_tree(self):
+        # /media linking to /run/media, a share mounted at /run/media/nas, a card beside it.
+        run_media = os.path.join(self.tmp, "run", "media")
+        share = os.path.join(run_media, "nas")
+        make_card(os.path.join(share, "COPY"))
+        make_card(os.path.join(run_media, "pilot", "TX16S"))
+        media = os.path.join(self.tmp, "linked_media")
+        self.link(run_media, media)
+        return media, share
+
+    def test_a_share_named_by_its_resolved_path_is_not_looked_at_through_a_linked_base(self):
+        media, share = self.linked_share_tree()
+        found, looked_at = self.scan_looked_at((media,), f"server:/export {share} nfs4 rw 0 0\n")
+        self.assertEqual(found, [os.path.join(media, "pilot", "TX16S")])
+        self.assertFalse([p for p in looked_at if os.path.basename(p.rstrip(os.sep)) in ("nas", "COPY")])
+
+    def test_a_linked_base_with_a_trailing_separator_still_skips_the_share(self):
+        media, share = self.linked_share_tree()
+        found, looked_at = self.scan_looked_at((media + os.sep,), f"server:/export {share} nfs4 rw 0 0\n")
+        self.assertEqual([os.path.basename(f) for f in found], ["TX16S"])
+        self.assertFalse([p for p in looked_at if os.path.basename(p.rstrip(os.sep)) in ("nas", "COPY")])
+
+    def test_a_share_below_a_nested_base_of_a_linked_outer_base_is_not_looked_at(self):
+        real_mnt = os.path.join(self.tmp, "var", "mnt")
+        real_removable = os.path.join(real_mnt, "chromeos", "removable")
+        share = os.path.join(real_removable, "nas")
+        make_card(os.path.join(share, "COPY"))
+        make_card(os.path.join(real_removable, "TX15"))
+        linked_mnt = os.path.join(self.tmp, "linked_mnt")
+        self.link(real_mnt, linked_mnt)
+        removable = os.path.join(linked_mnt, "chromeos", "removable")
+        found, looked_at = self.scan_looked_at((linked_mnt, removable), f"server:/export {share} nfs4 rw 0 0\n")
+        self.assertEqual(found, [os.path.join(removable, "TX15")])
+        self.assertFalse([p for p in looked_at if os.path.basename(p.rstrip(os.sep)) in ("nas", "COPY")])
+
     def test_cards_with_the_same_label_for_two_users_are_both_listed(self):
         first = os.path.join(self.media, "anna", "TX16S")
         second = os.path.join(self.media, "ben", "TX16S")

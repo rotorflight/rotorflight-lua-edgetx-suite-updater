@@ -941,10 +941,18 @@ class RadioDetector:
         for base in bases:
             if linked_below_outer_base(base):
                 continue
+            if on_network_share(base):
+                continue
+            # /proc/mounts names a share by its resolved path: where /mnt links to /var/mnt, a share
+            # at /mnt/nas is listed as /var/mnt/nas. The walk follows no links below the base, so a
+            # folder's resolved path is the base's resolved path plus the rest of its own.
+            prefix = base.rstrip(os.sep)
+            real_prefix = os.path.realpath(base).rstrip(os.sep)
             pending = [(base, 0)]
             while pending:
                 path, level = pending.pop()
-                if on_network_share(path) or in_found_card(path):
+                if (on_network_share(path) or on_network_share(real_prefix + path[len(prefix):])
+                        or in_found_card(path)):
                     continue
                 if level > 0:
                     is_radio, score = cls.is_likely_radio_root(path)

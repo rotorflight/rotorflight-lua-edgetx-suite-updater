@@ -21,6 +21,17 @@ updater = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(updater)
 
 
+def setUpModule():
+    # Installs take a per-card lock; keep the lock files out of the system's temporary folder.
+    global _LOCK_DIR
+    _LOCK_DIR = tempfile.mkdtemp()
+    updater.CARD_LOCK_DIR = _LOCK_DIR
+
+
+def tearDownModule():
+    shutil.rmtree(_LOCK_DIR, ignore_errors=True)
+
+
 class Dialogs:
     """Stands in for tkinter.messagebox and records what would have been shown."""
 

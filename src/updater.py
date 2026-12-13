@@ -12,6 +12,7 @@ import sys
 import json
 import hashlib
 import shutil
+import tempfile
 from stat import S_ISDIR
 import zipfile
 import threading
@@ -451,6 +452,67 @@ def card_space_message(stage_dir: str, target_root: str, log=lambda _message: No
     return (f"This install needs about {mb} MB of free space on the card, because the new version is "
             "copied next to the installed one before it replaces it. Free up that much space, then "
             "install again.")
+
+
+# Where the per-card install locks are kept; None means the system's temporary folder.
+CARD_LOCK_DIR = None
+
+
+class CardBusy(Exception):
+    """Another updater on this PC is installing onto the same card."""
+
+
+def card_lock_path(target_root: str) -> str:
+    """The lock file for a card, named by its normalised absolute path."""
+    key = os.path.normcase(os.path.abspath(target_root)).rstrip("\\/") or os.sep
+    digest = hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    return os.path.join(CARD_LOCK_DIR or tempfile.gettempdir(), f"rfsuite-updater-{digest}.lock")
+
+
+def acquire_card_lock(target_root: str, log=lambda _message: None):
+    """Takes the lock for a card and returns its open file, or None where no lock file can be opened.
+
+    The operating system holds the lock until the file is closed or the process ends, so an updater
+    that crashes or is closed leaves no lock behind. A lock another updater holds raises CardBusy;
+    any other failure to lock is logged and the install runs without the lock.
+    The file is never deleted: removing it could let a third updater lock a new file of that name.
+    """
+    path = card_lock_path(target_root)
+    try:
+        handle = open(path, "a+b")
+    except OSError as error:
+        log(f"Could not open the install lock {path}: {error}; installing without it.")
+        return None
+    try:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        handle.close()
+        if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+            log(f"Could not lock {path}: {error}; installing without the lock.")
+            return None
+        raise CardBusy("Another updater is installing onto this card. Wait for it to finish, then install "
+                       "again. This updater has not changed anything on the card.")
+    return handle
+
+
+def release_card_lock(handle) -> None:
+    if handle is None:
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass  # closing the file below releases it as well
+    finally:
+        handle.close()
 
 
 class InstallClosed(Exception):
@@ -1783,6 +1845,7 @@ class RFSuiteUpdaterApp:
     def _run_installer_worker(self, target_root: str, download_url: Optional[str], local_zip_path: Optional[str], is_branch: bool, language: str):
         import tempfile
         temp_dir = None
+        card_lock = None
         staging = None
         stage_out_dir = None
         copying_to_card = False  # the full-card advice is for a failure of this copy only
@@ -1794,6 +1857,9 @@ class RFSuiteUpdaterApp:
         self.install_temp_dir = None
 
         try:
+            # First: a second updater on this PC must not touch a card another one is installing onto.
+            card_lock = acquire_card_lock(target_root, self.log)
+
             # Inside the try, so that a failure to create it reaches the pilot like any other.
             temp_dir = tempfile.mkdtemp(prefix="rfsuite_updater_")
             self.install_temp_dir = temp_dir
@@ -1890,8 +1956,9 @@ class RFSuiteUpdaterApp:
             message = str(e) or type(e).__name__
             self.log(f"❌ Error during installation: {message}")
             self.set_status(f"Installation failed: {message}", is_error=True)
-            card_state = {"preparing": CARD_UNCHANGED, "replacing": CARD_INCOMPLETE,
-                          "finishing": CARD_NEW_COMPLETE}.get(self.install_phase)
+            card_state = None if isinstance(e, CardBusy) else {
+                "preparing": CARD_UNCHANGED, "replacing": CARD_INCOMPLETE,
+                "finishing": CARD_NEW_COMPLETE}.get(self.install_phase)
             if card_state:
                 self.log(card_state)
                 message = f"{message}\n\n{card_state}"
@@ -1907,6 +1974,7 @@ class RFSuiteUpdaterApp:
                 shutil.rmtree(staging, ignore_errors=True)
             if temp_dir:
                 shutil.rmtree(temp_dir, ignore_errors=True)
+            release_card_lock(card_lock)
             if not self.install_closing:  # a closed window has no Tk loop left to show anything
                 self.root.after(0, lambda: self._install_finished(show_result))
 

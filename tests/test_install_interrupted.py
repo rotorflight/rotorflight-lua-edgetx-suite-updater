@@ -7,6 +7,8 @@ import errno
 import importlib.util
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import types
@@ -19,6 +21,17 @@ UPDATER_PATH = os.path.join(HERE, "..", "src", "updater.py")
 _spec = importlib.util.spec_from_file_location("updater", UPDATER_PATH)
 updater = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(updater)
+
+
+def setUpModule():
+    # Installs take a per-card lock; keep the lock files out of the system's temporary folder.
+    global _LOCK_DIR
+    _LOCK_DIR = tempfile.mkdtemp()
+    updater.CARD_LOCK_DIR = _LOCK_DIR
+
+
+def tearDownModule():
+    shutil.rmtree(_LOCK_DIR, ignore_errors=True)
 
 
 def write(root, rel, text):
@@ -667,6 +680,171 @@ class TypeConflictTests(unittest.TestCase):
                 updater.type_conflict(staging, card)
         finally:
             os.lstat = real
+
+
+class CardLockTests(unittest.TestCase):
+    """Two updaters on one PC must not install onto the same card at the same time."""
+
+    PACKAGE = {f"SCRIPTS/RFSUITE/core/m{i:02}.lua": "new" for i in range(10)}
+    PACKAGE.update({"SCRIPTS/TOOLS/rfsuite.lua": "new entry", "WIDGETS/rfsuite/main.lua": "new widget"})
+
+    def setUp(self):
+        self.work = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.work, True)
+        self.package = os.path.join(self.work, "package.zip")
+        with zipfile.ZipFile(self.package, "w") as zf:
+            for rel, text in self.PACKAGE.items():
+                zf.writestr(rel, text)
+        self.shown = {}
+        dialogs = types.SimpleNamespace(
+            showerror=lambda _t, m: self.shown.setdefault(threading.current_thread().name, []).append(("error", m)),
+            showinfo=lambda _t, m: self.shown.setdefault(threading.current_thread().name, []).append(("info", m)))
+        real = updater.messagebox
+        updater.messagebox = dialogs
+        self.addCleanup(setattr, updater, "messagebox", real)
+
+    def card(self, name="card"):
+        card = os.path.join(self.work, name)
+        for i in range(10):
+            write(card, f"SCRIPTS/RFSUITE/core/m{i:02}.lua", "old")
+        write(card, "SCRIPTS/TOOLS/rfsuite.lua", "old entry")
+        return card
+
+    def install(self, card, copy_tree=None):
+        queued = []
+        host = types.SimpleNamespace(
+            install_gate=threading.Lock(), install_closing=False, log=lambda _m: None,
+            set_status=lambda _t, is_error=False: None,
+            root=types.SimpleNamespace(after=lambda _ms, fn=None: queued.append(fn)),
+            progress_bar=types.SimpleNamespace(stop=lambda: None),
+            install_btn=types.SimpleNamespace(configure=lambda **_kw: None),
+            _check_installed_version=lambda _root: None)
+        merge = types.MethodType(updater.RFSuiteUpdaterApp._merge_copy_tree, host)
+        host._merge_copy_tree = (lambda src, dst: copy_tree(merge, src, dst)) if copy_tree else merge
+        host._install_finished = types.MethodType(updater.RFSuiteUpdaterApp._install_finished, host)
+        updater.RFSuiteUpdaterApp._run_installer_worker(host, card, None, self.package, False, "en")
+        for callback in queued:
+            callback()
+
+    def complete(self, card):
+        files = snapshot(card)
+        return all(files.get(rel) == text for rel, text in self.PACKAGE.items())
+
+    def run_a_while(self, card_a, card_b):
+        """A copies its package onto card_a and waits there; meanwhile B installs onto card_b."""
+        staged, b_done = threading.Event(), threading.Event()
+
+        def hold(merge, src, dst):
+            merge(src, dst)
+            if os.path.basename(dst) == updater.CARD_STAGING_FOLDER:
+                staged.set()
+                b_done.wait(10)
+
+        a = threading.Thread(target=self.install, args=(card_a, hold), name="A", daemon=True)
+        a.start()
+        self.assertTrue(staged.wait(10))
+        b = threading.Thread(target=self.install, args=(card_b,), name="B", daemon=True)
+        b.start()
+        b.join(10)
+        b_done.set()
+        a.join(10)
+        self.assertFalse(a.is_alive() or b.is_alive())
+
+    def test_a_second_install_onto_the_same_card_is_refused_and_the_first_completes(self):
+        card = self.card()
+        before = {}
+
+        real_install = self.install
+
+        def install(card_path, copy_tree=None):
+            if threading.current_thread().name == "B":
+                before.update(snapshot(card_path))
+            real_install(card_path, copy_tree)
+            if threading.current_thread().name == "B":
+                self.after_b = snapshot(card_path)
+
+        self.install = install
+        self.run_a_while(card, card)
+        (kind_b, message_b), = self.shown["B"]
+        self.assertEqual(kind_b, "error")
+        self.assertIn("Another updater is installing onto this card", message_b)
+        self.assertNotIn(updater.CARD_UNCHANGED, message_b)
+        self.assertEqual(self.after_b, before)  # B touched nothing, A's staging folder included
+        self.assertEqual([k for k, _m in self.shown["A"]], ["info"])
+        self.assertTrue(self.complete(card))
+
+    def test_two_cards_install_at_the_same_time(self):
+        card_a, card_b = self.card("a"), self.card("b")
+        self.run_a_while(card_a, card_b)
+        self.assertEqual([k for k, _m in self.shown["A"]], ["info"])
+        self.assertEqual([k for k, _m in self.shown["B"]], ["info"])
+        self.assertTrue(self.complete(card_a) and self.complete(card_b))
+
+    def test_the_lock_is_released_after_each_install(self):
+        card = self.card()
+        self.install(card)
+        self.install(card)
+        self.assertEqual([k for k, _m in self.shown[threading.current_thread().name]], ["info", "info"])
+
+    def test_spellings_of_one_card_path_share_a_lock(self):
+        card = self.card()
+        key = updater.card_lock_path(card)
+        self.assertEqual(updater.card_lock_path(card + os.sep), key)
+        self.assertEqual(updater.card_lock_path(os.path.join(card, ".")), key)
+        if os.path.normcase("A") == os.path.normcase("a"):
+            self.assertEqual(updater.card_lock_path(card.upper()), key)
+        self.assertNotEqual(updater.card_lock_path(self.card("other")), key)
+
+    def test_without_a_lock_file_the_install_still_runs(self):
+        real = updater.CARD_LOCK_DIR
+        updater.CARD_LOCK_DIR = os.path.join(self.work, "missing", "folder")
+        self.addCleanup(setattr, updater, "CARD_LOCK_DIR", real)
+        card = self.card()
+        self.install(card)
+        self.assertEqual([k for k, _m in self.shown[threading.current_thread().name]], ["info"])
+        self.assertTrue(self.complete(card))
+
+    def test_a_file_system_that_cannot_lock_does_not_block_installs(self):
+        name = "locking" if os.name == "nt" else "flock"
+        module = __import__("msvcrt" if os.name == "nt" else "fcntl")
+        real = getattr(module, name)
+
+        def unsupported(*_args, **_kwargs):
+            raise OSError(errno.ENOLCK, "No locks available")
+
+        setattr(module, name, unsupported)
+        try:
+            card = self.card()
+            self.install(card)
+        finally:
+            setattr(module, name, real)
+        self.assertEqual([k for k, _m in self.shown[threading.current_thread().name]], ["info"])
+        self.assertTrue(self.complete(card))
+
+    def test_a_lock_held_by_another_process_refuses_and_ends_with_that_process(self):
+        card = self.card()
+        holder = subprocess.Popen(
+            [sys.executable, "-c",
+             "import importlib.util, sys, time\n"
+             "s = importlib.util.spec_from_file_location('u', sys.argv[1]); u = importlib.util.module_from_spec(s)\n"
+             "s.loader.exec_module(u); u.CARD_LOCK_DIR = sys.argv[2]\n"
+             "lock = u.acquire_card_lock(sys.argv[3]); print('held' if lock else 'none', flush=True); time.sleep(60)",
+             UPDATER_PATH, updater.CARD_LOCK_DIR, card],
+            stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        before = snapshot(card)
+        self.install(card)
+        name = threading.current_thread().name
+        self.assertIn("Another updater is installing onto this card", self.shown[name][-1][1])
+        self.assertEqual(snapshot(card), before)
+        self.assertFalse(os.path.lexists(os.path.join(card, updater.CARD_STAGING_FOLDER)))
+        holder.kill()  # not a clean exit: the operating system must release the lock
+        holder.wait(10)
+        self.install(card)
+        self.assertEqual(self.shown[name][-1][0], "info")
+        self.assertTrue(self.complete(card))
 
 
 class StagingAliasTests(unittest.TestCase):

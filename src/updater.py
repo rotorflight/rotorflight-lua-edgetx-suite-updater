@@ -462,27 +462,48 @@ class CardBusy(Exception):
     """Another updater on this PC is installing onto the same card."""
 
 
+class CardLockUnavailable(Exception):
+    """The install lock could not be taken for another reason than another updater holding it."""
+
+
 def card_lock_path(target_root: str) -> str:
-    """The lock file for a card, named by its normalised absolute path."""
+    """The lock file for a card, named by the user and the card's normalised absolute path.
+
+    The user's id is part of the name where the system has one: in a shared temporary folder a
+    lock file another account left behind could not be opened, and would refuse every install.
+    """
     key = os.path.normcase(os.path.abspath(target_root)).rstrip("\\/") or os.sep
     digest = hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()[:16]
-    return os.path.join(CARD_LOCK_DIR or tempfile.gettempdir(), f"rfsuite-updater-{digest}.lock")
+    user = f"{os.getuid()}-" if hasattr(os, "getuid") else ""
+    return os.path.join(CARD_LOCK_DIR or tempfile.gettempdir(), f"rfsuite-updater-{user}{digest}.lock")
+
+
+def _lock_unavailable(path, error) -> CardLockUnavailable:
+    where = path or "in the temporary folder"
+    reason = getattr(error, "strerror", None) or str(error) or type(error).__name__
+    return CardLockUnavailable(f"The updater could not take its install lock {where} ({reason}). "
+                               "It needs to create and write that file to install. "
+                               "This updater has not changed anything on the card.")
 
 
 def acquire_card_lock(target_root: str, log=lambda _message: None):
-    """Takes the lock for a card and returns its open file, or None where no lock file can be opened.
+    """Takes the lock for a card and returns its open file.
 
     The operating system holds the lock until the file is closed or the process ends, so an updater
-    that crashes or is closed leaves no lock behind. A lock another updater holds raises CardBusy;
-    any other failure to lock is logged and the install runs without the lock.
+    that crashes or is closed leaves no lock behind. A lock another updater holds raises CardBusy.
+    Any other failure -- the lock file cannot be made or opened, or the lock call fails for another
+    reason -- raises CardLockUnavailable, so two installs can never share the card unguarded. Which
+    call failed decides, not the error number alone: Windows reports a refused open and a held lock
+    with the same one.
     The file is never deleted: removing it could let a third updater lock a new file of that name.
     """
-    path = card_lock_path(target_root)
+    path = None
     try:
+        path = card_lock_path(target_root)
         handle = open(path, "a+b")
     except OSError as error:
-        log(f"Could not open the install lock {path}: {error}; installing without it.")
-        return None
+        log(f"Could not open the install lock {path}: {error}")
+        raise _lock_unavailable(path, error)
     try:
         if os.name == "nt":
             import msvcrt
@@ -493,9 +514,10 @@ def acquire_card_lock(target_root: str, log=lambda _message: None):
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as error:
         handle.close()
-        if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
-            log(f"Could not lock {path}: {error}; installing without the lock.")
-            return None
+        held = (errno.EACCES,) if os.name == "nt" else (errno.EAGAIN, errno.EWOULDBLOCK)
+        if error.errno not in held:
+            log(f"Could not lock {path}: {error}")
+            raise _lock_unavailable(path, error)
         raise CardBusy("Another updater is installing onto this card. Wait for it to finish, then install "
                        "again. This updater has not changed anything on the card.")
     return handle
@@ -1956,7 +1978,7 @@ class RFSuiteUpdaterApp:
             message = str(e) or type(e).__name__
             self.log(f"❌ Error during installation: {message}")
             self.set_status(f"Installation failed: {message}", is_error=True)
-            card_state = None if isinstance(e, CardBusy) else {
+            card_state = None if isinstance(e, (CardBusy, CardLockUnavailable)) else {
                 "preparing": CARD_UNCHANGED, "replacing": CARD_INCOMPLETE,
                 "finishing": CARD_NEW_COMPLETE}.get(self.install_phase)
             if card_state:

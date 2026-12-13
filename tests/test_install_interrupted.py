@@ -795,31 +795,64 @@ class CardLockTests(unittest.TestCase):
             self.assertEqual(updater.card_lock_path(card.upper()), key)
         self.assertNotEqual(updater.card_lock_path(self.card("other")), key)
 
-    def test_without_a_lock_file_the_install_still_runs(self):
-        real = updater.CARD_LOCK_DIR
-        updater.CARD_LOCK_DIR = os.path.join(self.work, "missing", "folder")
-        self.addCleanup(setattr, updater, "CARD_LOCK_DIR", real)
-        card = self.card()
-        self.install(card)
-        self.assertEqual([k for k, _m in self.shown[threading.current_thread().name]], ["info"])
-        self.assertTrue(self.complete(card))
+    def assert_refused_as_unavailable(self, card, before):
+        name = threading.current_thread().name
+        (kind, message), = self.shown[name]
+        self.assertEqual(kind, "error", message)
+        self.assertIn("could not take its install lock", message)
+        self.assertIn(updater.card_lock_path(card), message)
+        self.assertIn("has not changed anything on the card", message)
+        self.assertIn("needs to create and write that file", message)
+        self.assertNotIn("Another updater", message)
+        self.assertNotIn("Wait for it to finish", message)
+        self.assertNotIn(updater.CARD_UNCHANGED, message)
+        self.assertEqual(snapshot(card), before)
+        self.assertFalse(os.path.lexists(os.path.join(card, updater.CARD_STAGING_FOLDER)))
 
-    def test_a_file_system_that_cannot_lock_does_not_block_installs(self):
+    def test_a_lock_file_that_cannot_be_opened_refuses_the_install(self):
+        for code in (errno.EACCES, errno.ENOENT, errno.EROFS):
+            with self.subTest(errno=errno.errorcode[code]):
+                self.shown.clear()
+                card = self.card(f"card-{code}")
+                before = snapshot(card)
+                real_open = open
+
+                def refuse_lock_file(path, *args, **kwargs):
+                    if str(path).endswith(".lock"):
+                        raise OSError(code, os.strerror(code))
+                    return real_open(path, *args, **kwargs)
+
+                updater.open = refuse_lock_file  # the module's own name shadows the builtin
+                try:
+                    self.install(card)
+                finally:
+                    del updater.open
+                self.assert_refused_as_unavailable(card, before)
+
+    def test_a_lock_call_that_fails_for_another_reason_refuses_the_install(self):
         name = "locking" if os.name == "nt" else "flock"
         module = __import__("msvcrt" if os.name == "nt" else "fcntl")
         real = getattr(module, name)
+        codes = [errno.ENOLCK, errno.EIO] + ([errno.EACCES] if os.name != "nt" else [])
+        for code in codes:
+            with self.subTest(errno=errno.errorcode[code]):
+                self.shown.clear()
+                card = self.card(f"card-{code}")
+                before = snapshot(card)
 
-        def unsupported(*_args, **_kwargs):
-            raise OSError(errno.ENOLCK, "No locks available")
+                def fail(*_args, **_kwargs):
+                    raise OSError(code, os.strerror(code))
 
-        setattr(module, name, unsupported)
-        try:
-            card = self.card()
-            self.install(card)
-        finally:
-            setattr(module, name, real)
-        self.assertEqual([k for k, _m in self.shown[threading.current_thread().name]], ["info"])
-        self.assertTrue(self.complete(card))
+                setattr(module, name, fail)
+                try:
+                    self.install(card)
+                finally:
+                    setattr(module, name, real)
+                self.assert_refused_as_unavailable(card, before)
+
+    @unittest.skipUnless(hasattr(os, "getuid"), "user ids")
+    def test_the_lock_file_name_carries_the_user(self):
+        self.assertIn(f"rfsuite-updater-{os.getuid()}-", os.path.basename(updater.card_lock_path(self.card())))
 
     def test_a_lock_held_by_another_process_refuses_and_ends_with_that_process(self):
         card = self.card()

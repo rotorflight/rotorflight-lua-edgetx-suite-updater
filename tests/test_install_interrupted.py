@@ -254,6 +254,42 @@ class FakeCardInstallTests(unittest.TestCase):
         self.assertNotIn(updater.CARD_INCOMPLETE, message)
         self.assertEqual(files["SCRIPTS/RFSUITE/core/lib/c.lua"], "new c")
 
+    def add_to_package(self, entries):
+        with zipfile.ZipFile(self.package, "a") as zf:
+            for rel, text in entries.items():
+                zf.writestr(rel, text)
+
+    def assert_refused_with_the_suite_unchanged(self):
+        files = self.install()
+        message = self.error_dialog()
+        self.assertIn("at its top level that is the same, on this card, as '.rfsuite-install'", message)
+        self.assertIn(updater.CARD_UNCHANGED, message)
+        self.assertNotIn("needs about", message)
+        self.assertEqual(files, self.INSTALLED)
+
+    def test_a_package_with_a_top_level_file_of_the_staging_name_is_refused(self):
+        self.add_to_package({updater.CARD_STAGING_FOLDER: "x"})
+        self.assert_refused_with_the_suite_unchanged()
+
+    def test_a_package_with_a_top_level_folder_of_the_staging_name_is_refused(self):
+        # Without the check this folder was merged over the package's own files, and reported success.
+        self.add_to_package({updater.CARD_STAGING_FOLDER + "/SCRIPTS/RFSUITE/core/main.lua": "planted"})
+        self.assert_refused_with_the_suite_unchanged()
+
+    def test_the_staging_name_in_another_case_is_refused_where_the_card_ignores_case(self):
+        probe = os.path.join(self.work, "CaseProbe")
+        os.makedirs(probe)
+        if not os.path.exists(probe.lower()):
+            self.skipTest("this file system tells the two names apart, so they do not collide")
+        self.add_to_package({updater.CARD_STAGING_FOLDER.upper() + "/x.lua": "x"})
+        self.assert_refused_with_the_suite_unchanged()
+
+    def test_the_staging_name_deeper_in_the_package_is_installed(self):
+        self.add_to_package({"SCRIPTS/" + updater.CARD_STAGING_FOLDER + "/x.lua": "deep"})
+        files = self.install()
+        self.assertEqual([d[0] for d in self.dialogs.shown], ["info"])
+        self.assertEqual(files["SCRIPTS/" + updater.CARD_STAGING_FOLDER + "/x.lua"], "deep")
+
     def test_a_staging_folder_left_by_an_earlier_install_is_replaced(self):
         write(self.card, updater.CARD_STAGING_FOLDER + "/SCRIPTS/RFSUITE/core/stale.lua", "stale")
         files = self.install()
@@ -494,6 +530,48 @@ class CardSpaceTests(unittest.TestCase):
         self.assertIsInstance(size, int)
         self.assertGreaterEqual(size, 512)
         self.assertEqual(size & (size - 1), 0)  # a power of two
+
+
+class StagingAliasTests(unittest.TestCase):
+    def setUp(self):
+        self.card = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.card, True)
+        self.staging = os.path.join(self.card, updater.CARD_STAGING_FOLDER)
+        write(self.staging, "SCRIPTS/TOOLS/rfsuite.lua", "x")
+        write(self.card, "SCRIPTS/TOOLS/rfsuite.lua", "installed")
+
+    def test_ordinary_entries_are_not_the_staging_folder(self):
+        self.assertIsNone(updater.entry_that_is_the_staging_folder(self.staging, self.card))
+
+    def test_an_entry_whose_place_leads_into_the_staging_folder_is_found(self):
+        # Stands in for any other name of the staging folder on the card (a short 8.3 name, say).
+        try:
+            os.symlink(self.staging, os.path.join(self.card, "ALIAS"), target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("no symbolic links here")
+        write(self.staging, "ALIAS/x.lua", "x")
+        self.assertEqual(updater.entry_that_is_the_staging_folder(self.staging, self.card), "ALIAS")
+
+    def test_a_place_that_cannot_be_read_stops_the_install(self):
+        real = os.lstat
+
+        def unreadable(path, *args, **kwargs):
+            if os.path.basename(os.path.dirname(str(path))) == "SCRIPTS":
+                raise OSError(errno.EIO, "Input/output error")
+            return real(path, *args, **kwargs)
+
+        os.lstat = unreadable
+        try:
+            with self.assertRaises(OSError):
+                updater.entry_that_is_the_staging_folder(self.staging, self.card)
+        finally:
+            os.lstat = real
+        self.assertEqual(sorted(os.listdir(self.staging)), ["SCRIPTS"])  # the marker is gone
+
+    def test_the_marker_is_removed_again(self):
+        before = sorted(os.listdir(self.staging))
+        updater.entry_that_is_the_staging_folder(self.staging, self.card)
+        self.assertEqual(sorted(os.listdir(self.staging)), before)
 
 
 class CloseDuringInstallTests(unittest.TestCase):

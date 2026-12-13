@@ -458,13 +458,47 @@ def stage_on_card(stage_dir: str, target_root: str, copy_tree, log=lambda _messa
     This is the long part of an install. It runs while the installed suite is still complete, so a
     card that fills up or is pulled here, or a window closed here, leaves that suite as it was. A
     staging folder left by an earlier install is removed first; one that cannot be removed raises.
+
+    A package whose top level holds an entry that is the staging folder itself on this card is
+    refused before the installed suite is touched: moving it into place would collide with the
+    staging folder. The card is asked, not the name, because FAT ignores case, drops a trailing dot
+    and also finds a folder by its short 8.3 name.
     """
     staging = os.path.join(target_root, CARD_STAGING_FOLDER)
     if os.path.lexists(staging):
         log("Removing the staging folder an earlier install left on the card...")
         shutil.rmtree(staging)
     copy_tree(stage_dir, staging)
+    name = entry_that_is_the_staging_folder(staging, target_root)
+    if name is not None:
+        raise ValueError(f"The package has an entry '{name}' at its top level that is the same, on this card, "
+                         f"as '{CARD_STAGING_FOLDER}', the folder this installer uses for its own copy. Remove "
+                         "that entry from the package, then install again.")
     return staging
+
+
+def entry_that_is_the_staging_folder(staging: str, target_root: str) -> Optional[str]:
+    """The staged top-level entry whose place on the card is the staging folder itself, or None.
+
+    Asked by path, the way the move will resolve it: an empty marker with a random name is put into
+    the staging folder, and an entry whose place on the card shows that marker inside it leads into
+    the staging folder, whatever the alias (case, a trailing dot, a short 8.3 name, a link).
+    """
+    marker_name = "~" + os.urandom(4).hex()
+    marker = os.path.join(staging, marker_name)
+    open(marker, "x").close()
+    try:
+        for name in os.listdir(staging):
+            if name == marker_name:
+                continue
+            try:
+                os.lstat(os.path.join(target_root, name, marker_name))
+            except (FileNotFoundError, NotADirectoryError):
+                continue  # an ordinary place: it does not lead into the staging folder
+            return name  # any other error raises: an unchecked entry must not reach the swap
+        return None
+    finally:
+        os.remove(marker)
 
 
 def move_staged_into_place(staging: str, target_root: str) -> None:

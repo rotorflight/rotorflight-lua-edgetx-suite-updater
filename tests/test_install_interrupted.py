@@ -711,6 +711,71 @@ class TypeConflictTests(unittest.TestCase):
             os.lstat = real
 
 
+class MountedFolderTests(unittest.TestCase):
+    """A folder of another drive or file system mounted into the install folder: the move cannot rename
+    across it, so the install is refused before the installed suite is touched."""
+
+    BASE_CARD = dict(TypeConflictTests.BASE_CARD, **{"SOUNDS/en/hello.wav": "pilot sound"})
+    BASE_PACKAGE = TypeConflictTests.BASE_PACKAGE
+    install = TypeConflictTests.install
+
+    def mount(self, rel):
+        """Reports the card folder `rel` (under any card made by install) as another device."""
+        real = updater.device_of
+
+        def device_of(path):
+            parts = os.path.normcase(os.path.abspath(path)).replace(os.sep, "/")
+            if parts.endswith("/card/" + os.path.normcase(rel).replace(os.sep, "/")):
+                return real(path) + 1
+            return real(path)
+
+        updater.device_of = device_of
+        self.addCleanup(setattr, updater, "device_of", real)
+
+    def test_a_mounted_folder_the_package_writes_into_is_refused_with_the_card_unchanged(self):
+        for rel in ("SCRIPTS", "SCRIPTS/RFSUITE", "SCRIPTS/RFSUITE/core", "SCRIPTS/TOOLS"):
+            with self.subTest(rel=rel):
+                self.mount(rel)
+                (kind, message), before, after = self.install("WIDGETS/w", None, None)
+                self.assertEqual(kind, "error", message)
+                self.assertIn(f"The folder '{rel}' in the install folder is on another drive", message)
+                self.assertIn(updater.CARD_UNCHANGED, message)
+                self.assertEqual(after, before)
+                self.doCleanups()
+
+    def test_a_mounted_folder_the_package_does_not_write_into_installs(self):
+        self.mount("SOUNDS")
+        (kind, message), _before, after = self.install("WIDGETS/w", None, None)
+        self.assertEqual(kind, "info", message)
+        self.assertEqual(after["SCRIPTS/RFSUITE/core/main.lua"], "new core")
+        self.assertEqual(after["SOUNDS/en/hello.wav"], "pilot sound")
+
+    def test_a_folder_the_card_does_not_have_yet_is_not_asked(self):
+        asked = []
+        real = updater.device_of
+        updater.device_of = lambda path: asked.append(path) or real(path)
+        self.addCleanup(setattr, updater, "device_of", real)
+        (kind, message), _before, _after = self.install("NEWTOP/w", "folder", None)
+        self.assertEqual(kind, "info", message)
+        self.assertTrue(any(os.path.normcase(p).endswith(os.path.normcase(os.path.join("card", "SCRIPTS"))) for p in asked), asked)
+        self.assertFalse([p for p in asked if "newtop" in os.path.normcase(p).lower()], asked)
+
+    def test_a_place_that_cannot_be_read_stops_the_install_with_the_card_unchanged(self):
+        real = updater.device_of
+
+        def device_of(path):
+            if os.path.normcase(path).endswith(os.path.normcase(os.path.join("card", "SCRIPTS"))):
+                raise PermissionError(errno.EACCES, "denied", path)
+            return real(path)
+
+        updater.device_of = device_of
+        self.addCleanup(setattr, updater, "device_of", real)
+        (kind, message), before, after = self.install("WIDGETS/w", None, None)
+        self.assertEqual(kind, "error", message)
+        self.assertIn(updater.CARD_UNCHANGED, message)
+        self.assertEqual(after, before)
+
+
 class CardLockTests(unittest.TestCase):
     """Two updaters on one PC must not install onto the same card at the same time."""
 

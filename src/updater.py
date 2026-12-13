@@ -569,6 +569,11 @@ def stage_on_card(stage_dir: str, target_root: str, copy_tree, log=lambda _messa
         in_package = "folder" if on_card == "file" else "file"
         raise ValueError(f"The package has a {in_package} '{path}' where the card has a {on_card} of that name. "
                          "Remove or rename it in the package, then install again.")
+    mounted = folder_on_another_device(staging, target_root)
+    if mounted is not None:
+        raise ValueError(f"The folder '{mounted}' in the install folder is on another drive or file system, "
+                         "mounted into it. The installer moves the package into place and cannot move files "
+                         "onto another drive. Install into a folder without a mounted folder inside it.")
     return staging
 
 
@@ -619,6 +624,39 @@ def type_conflict(staging: str, target_root: str) -> Optional[tuple]:
         found = walk((name,))
         if found:
             return found
+    return None
+
+
+def device_of(path: str) -> int:
+    return os.stat(path).st_dev
+
+
+def folder_on_another_device(staging: str, target_root: str) -> Optional[str]:
+    """The card folder the move would write into that is on another device than the staging folder, or None.
+
+    The move renames, and a rename cannot cross devices. On an SD card everything is one device; a folder
+    of another drive or file system mounted into the install folder is not, and would stop the move
+    after the installed suite was removed. Asked for every staged folder whose place on the card is a
+    folder already, before the installed suite is touched. A place that cannot be read raises.
+    """
+    device = device_of(staging)
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    for folder, subfolders, _files in os.walk(staging, onerror=fail):
+        rel = os.path.relpath(folder, staging)
+        place = target_root if rel == os.curdir else os.path.join(target_root, rel)
+        try:
+            st = os.lstat(place)
+        except FileNotFoundError:
+            subfolders[:] = []  # moved whole, inside the staging folder's device
+            continue
+        if not S_ISDIR(st.st_mode):
+            subfolders[:] = []
+            continue
+        if device_of(place) != device:
+            return rel.replace(os.sep, "/")
     return None
 
 

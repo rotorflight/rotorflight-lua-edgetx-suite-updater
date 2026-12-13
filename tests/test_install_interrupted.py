@@ -574,7 +574,7 @@ class TypeConflictTests(unittest.TestCase):
         "SCRIPTS/RFSUITE/core/main.lua": "new core",
     }
 
-    def install(self, path, in_package, on_card, card_path=None):
+    def install(self, path, in_package, on_card, card_path=None, via_link=False):
         work = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, work, True)
         card = os.path.join(work, "card")
@@ -610,7 +610,11 @@ class TypeConflictTests(unittest.TestCase):
             _check_installed_version=lambda _root: None)
         host._merge_copy_tree = types.MethodType(updater.RFSuiteUpdaterApp._merge_copy_tree, host)
         host._install_finished = types.MethodType(updater.RFSuiteUpdaterApp._install_finished, host)
-        updater.RFSuiteUpdaterApp._run_installer_worker(host, card, None, package, False, "en")
+        target = card
+        if via_link:  # the install folder chosen through a link to it
+            target = os.path.join(work, "link")
+            os.symlink(card, target, target_is_directory=True)
+        updater.RFSuiteUpdaterApp._run_installer_worker(host, target, None, package, False, "en")
         for callback in queued:
             callback()
         self.assertEqual(len(shown), 1, shown)
@@ -715,7 +719,8 @@ class MountedFolderTests(unittest.TestCase):
     """A folder of another drive or file system mounted into the install folder: the move cannot rename
     across it, so the install is refused before the installed suite is touched."""
 
-    BASE_CARD = dict(TypeConflictTests.BASE_CARD, **{"SOUNDS/en/hello.wav": "pilot sound"})
+    BASE_CARD = dict(TypeConflictTests.BASE_CARD, **{"SOUNDS/en/hello.wav": "pilot sound",
+                                                     "SCRIPTS/RFSUITE/core/obsolete/old.lua": "old only"})
     BASE_PACKAGE = TypeConflictTests.BASE_PACKAGE
     install = TypeConflictTests.install
 
@@ -725,7 +730,8 @@ class MountedFolderTests(unittest.TestCase):
 
         def device_of(path):
             parts = os.path.normcase(os.path.abspath(path)).replace(os.sep, "/")
-            if parts.endswith("/card/" + os.path.normcase(rel).replace(os.sep, "/")):
+            mounted = os.path.normcase(rel).replace(os.sep, "/")
+            if parts.endswith("/card/" + mounted) or parts.endswith("/link/" + mounted):
                 return real(path) + 1
             return real(path)
 
@@ -733,7 +739,8 @@ class MountedFolderTests(unittest.TestCase):
         self.addCleanup(setattr, updater, "device_of", real)
 
     def test_a_mounted_folder_the_package_writes_into_is_refused_with_the_card_unchanged(self):
-        for rel in ("SCRIPTS", "SCRIPTS/RFSUITE", "SCRIPTS/RFSUITE/core", "SCRIPTS/TOOLS"):
+        for rel in ("SCRIPTS", "SCRIPTS/RFSUITE", "SCRIPTS/RFSUITE/core", "SCRIPTS/TOOLS",
+                    "SCRIPTS/RFSUITE/core/obsolete"):  # the last only on the card, inside a removed folder
             with self.subTest(rel=rel):
                 self.mount(rel)
                 (kind, message), before, after = self.install("WIDGETS/w", None, None)
@@ -742,6 +749,20 @@ class MountedFolderTests(unittest.TestCase):
                 self.assertIn(updater.CARD_UNCHANGED, message)
                 self.assertEqual(after, before)
                 self.doCleanups()
+
+    def test_a_mounted_folder_is_found_when_the_install_folder_is_chosen_through_a_link(self):
+        probe = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, probe, True)
+        try:
+            os.symlink(probe, os.path.join(probe, "link"), target_is_directory=True)
+        except (OSError, NotImplementedError) as e:
+            self.skipTest(f"no symbolic links here: {e}")
+        self.mount("SCRIPTS/TOOLS")
+        (kind, message), before, after = self.install("WIDGETS/w", None, None, via_link=True)
+        self.assertEqual(kind, "error", message)
+        self.assertIn("The folder 'SCRIPTS/TOOLS' in the install folder is on another drive", message)
+        self.assertIn(updater.CARD_UNCHANGED, message)
+        self.assertEqual(after, before)
 
     def test_a_mounted_folder_the_package_does_not_write_into_installs(self):
         self.mount("SOUNDS")

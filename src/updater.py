@@ -636,27 +636,41 @@ def folder_on_another_device(staging: str, target_root: str) -> Optional[str]:
 
     The move renames, and a rename cannot cross devices. On an SD card everything is one device; a folder
     of another drive or file system mounted into the install folder is not, and would stop the move
-    after the installed suite was removed. Asked for every staged folder whose place on the card is a
-    folder already, before the installed suite is touched. A place that cannot be read raises.
+    after the installed suite was removed. Asked, before the installed suite is touched, for every
+    staged folder whose place on the card is a folder already, and for every folder inside the code
+    folders remove_previous_code removes, which a mount would stop half way. A place that cannot be
+    read raises. A mount of the same device (a bind mount) is not told apart.
     """
     device = device_of(staging)
 
     def fail(error: OSError) -> None:
         raise error
 
+    def found(place: str) -> str:
+        return os.path.relpath(place, target_root).replace(os.sep, "/")
+
     for folder, subfolders, _files in os.walk(staging, onerror=fail):
         rel = os.path.relpath(folder, staging)
-        place = target_root if rel == os.curdir else os.path.join(target_root, rel)
-        try:
-            st = os.lstat(place)
-        except FileNotFoundError:
-            subfolders[:] = []  # moved whole, inside the staging folder's device
-            continue
-        if not S_ISDIR(st.st_mode):
-            subfolders[:] = []
-            continue
+        if rel == os.curdir:
+            place = target_root  # the install folder itself, also when it is reached by a link
+        else:
+            place = os.path.join(target_root, rel)
+            try:
+                st = os.lstat(place)
+            except FileNotFoundError:
+                subfolders[:] = []  # moved whole, inside the staging folder's device
+                continue
+            if not S_ISDIR(st.st_mode):
+                subfolders[:] = []
+                continue
         if device_of(place) != device:
-            return rel.replace(os.sep, "/")
+            return found(place)
+    for parts in REMOVED_CODE_FOLDERS:
+        removed = os.path.join(target_root, *parts)
+        if os.path.isdir(removed) and not os.path.islink(removed):
+            for folder, _subfolders, _files in os.walk(removed, onerror=fail):
+                if device_of(folder) != device:
+                    return found(folder)
     return None
 
 

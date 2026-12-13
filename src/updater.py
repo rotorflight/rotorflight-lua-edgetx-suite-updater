@@ -372,7 +372,7 @@ CARD_STAGING_FOLDER = ".rfsuite-install"
 
 # What the pilot is told about the card when an install fails.
 CARD_UNCHANGED = "The suite on the card was not changed."
-CARD_INCOMPLETE = ("The suite on the card is now incomplete and may not start on the radio. "
+CARD_INCOMPLETE = ("The suite on the card may now be incomplete and may not start on the radio. "
                    "Run the install again before you fly.")
 CARD_NEW_COMPLETE = ("The new suite is complete on the card, but some files of the previous one "
                      "may be left beside it.")
@@ -1766,7 +1766,7 @@ class RFSuiteUpdaterApp:
     def _confirm_close_during_install(self, phase: str) -> bool:
         if phase == "replacing":
             text = ("The install is replacing the suite on the card right now. If you close the "
-                    "window, the suite on the card is left incomplete and may not start.")
+                    "window, the suite on the card may be left incomplete and may not start.")
         elif phase == "finishing":
             text = "The install is almost done. The new suite is already complete on the card."
         else:

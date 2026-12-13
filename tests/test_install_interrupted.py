@@ -243,6 +243,22 @@ class FakeCardInstallTests(unittest.TestCase):
         self.assertIn(updater.CARD_INCOMPLETE, self.logs)
         self.assertIsNone(self.host.install_phase)
 
+    def test_a_card_lost_before_anything_was_removed_is_not_called_incomplete_for_certain(self):
+        # The card goes away right after the install has started to replace the suite, before
+        # anything was removed: the dialog must not state as a fact that the suite is incomplete.
+        self.replace(updater, "remove_previous_code", lambda *_args, **_kwargs: None)
+
+        def card_gone(*_args, **_kwargs):
+            raise OSError(errno.EIO, "Input/output error")
+
+        self.replace(updater, "move_staged_into_place", card_gone)
+        files = self.install()
+        message = self.error_dialog()
+        self.assertIn(updater.CARD_INCOMPLETE, message)
+        self.assertNotIn("is now incomplete", message)
+        self.assertIn("may now be incomplete", message)
+        self.assertEqual(files, self.INSTALLED)
+
     def test_a_failure_after_the_new_suite_is_in_place_says_so(self):
         def refuse(*_args, **_kwargs):
             raise PermissionError(errno.EACCES, "Permission denied")
@@ -603,7 +619,6 @@ class TypeConflictTests(unittest.TestCase):
                         else:
                             self.assertEqual(kind, "info", message)
                             self.assertEqual(after["SCRIPTS/RFSUITE/core/main.lua"], "new core")
-
     def test_a_file_where_the_card_should_have_the_code_folder_is_refused(self):
         # The exemption for the folders the install empties holds only where the card has a folder.
         self.BASE_CARD = {k: v for k, v in self.BASE_CARD.items() if not k.startswith("SCRIPTS/RFSUITE/core/")}
@@ -762,7 +777,7 @@ class CloseDuringInstallTests(unittest.TestCase):
 
     def test_closing_while_the_suite_is_replaced_warns_that_it_is_left_incomplete(self):
         shown, _destroyed, _temp_kept = self.close("replacing", answer=False)
-        self.assertIn("left incomplete", shown[0][2])
+        self.assertIn("may be left incomplete", shown[0][2])
 
 
 class WindowCloseIsGuardedTests(unittest.TestCase):

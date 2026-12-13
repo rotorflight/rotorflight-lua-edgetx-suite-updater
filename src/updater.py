@@ -913,10 +913,14 @@ class RadioDetector:
             return any(path == m or path.startswith(m + "/") for m in network)
 
         found = []
+        # The same card under two names, as when /media links to /run/media: listed once, under the
+        # name it was first found by. Every name it was found under still counts as a card below.
+        found_real = set()
+        card_paths = []
 
         def in_found_card(path: str) -> bool:
             # A card, or a folder on it, reached again from a base nested in another base.
-            return any(path == f[0] or path.startswith(f[0].rstrip(os.sep) + os.sep) for f in found)
+            return any(path == c or path.startswith(c.rstrip(os.sep) + os.sep) for c in card_paths)
 
         def linked_below_outer_base(base: str) -> bool:
             # A base inside another base (/mnt/chromeos/removable in /mnt) is reached only the way the
@@ -945,7 +949,11 @@ class RadioDetector:
                 if level > 0:
                     is_radio, score = cls.is_likely_radio_root(path)
                     if is_radio:
-                        found.append((path, f"{os.path.basename(path)} (Radio)", score, True))
+                        card_paths.append(path)
+                        real = os.path.realpath(path)
+                        if real not in found_real:
+                            found_real.add(real)
+                            found.append((path, f"{os.path.basename(path)} (Radio)", score, True))
                         continue
                 if level >= depth:
                     continue

@@ -178,6 +178,35 @@ class ScanLinuxMountsTest(unittest.TestCase):
         self.assertEqual(sorted(f[0] for f in found),
                          sorted([os.path.join(linked_mnt, "TX16S"), os.path.join(removable, "TX15")]))
 
+    def test_a_card_reached_through_a_linked_base_and_its_target_is_listed_once(self):
+        # Some systems link /media to /run/media: both bases reach the same card.
+        run_media = os.path.join(self.tmp, "run", "media")
+        make_card(os.path.join(run_media, "pilot", "TX16S"))
+        media = os.path.join(self.tmp, "linked_media")
+        self.link(run_media, media)
+        found = Detector.scan_linux_mounts(bases=(media, run_media), mounts_text="")
+        # Listed under the name it was found by first, not under its resolved name.
+        self.assertEqual([f[0] for f in found], [os.path.join(media, "pilot", "TX16S")])
+
+    def test_a_base_inside_a_card_found_under_its_second_name_is_not_scanned(self):
+        # The card is listed under the linked name; the nested base below its other name is still in it.
+        card = os.path.join(self.mnt, "chromeos")
+        make_card(card)
+        removable = os.path.join(card, "removable")
+        make_card(os.path.join(removable, "COPY"))
+        linked = os.path.join(self.tmp, "linked_mnt")
+        self.link(self.mnt, linked)
+        found = Detector.scan_linux_mounts(bases=(linked, self.mnt, removable), mounts_text="")
+        self.assertEqual([f[0] for f in found], [os.path.join(linked, "chromeos")])
+
+    def test_cards_with_the_same_label_for_two_users_are_both_listed(self):
+        first = os.path.join(self.media, "anna", "TX16S")
+        second = os.path.join(self.media, "ben", "TX16S")
+        make_card(first)
+        make_card(second)
+        found, _ = self.scan()
+        self.assertEqual(sorted(found), sorted([first, second]))
+
     def test_an_unreadable_folder_is_skipped(self):
         card = os.path.join(self.media, "pilot", "TX16S")
         make_card(card)

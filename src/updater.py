@@ -471,8 +471,13 @@ def card_lock_path(target_root: str) -> str:
 
     The user's id is part of the name where the system has one: in a shared temporary folder a
     lock file another account left behind could not be opened, and would refuse every install.
+    A path the system cannot resolve keeps its absolute form, so the lock can still be taken.
     """
-    key = os.path.normcase(os.path.realpath(target_root)).rstrip(os.sep + (os.altsep or "")) or os.sep
+    try:
+        resolved = os.path.realpath(target_root)
+    except (OSError, ValueError):
+        resolved = os.path.abspath(target_root)
+    key = os.path.normcase(resolved).rstrip(os.sep + (os.altsep or "")) or os.sep
     digest = hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()[:16]
     user = f"{os.getuid()}-" if hasattr(os, "getuid") else ""
     return os.path.join(CARD_LOCK_DIR or tempfile.gettempdir(), f"rfsuite-updater-{user}{digest}.lock")

@@ -966,6 +966,25 @@ class CardLockTests(unittest.TestCase):
             return  # no symbolic links here
         self.assertEqual(updater.card_lock_path(link), key)
 
+    def test_a_path_that_cannot_be_resolved_still_gets_its_lock(self):
+        card = self.card()
+
+        def realpath(path, *args, **kwargs):
+            raise OSError(errno.EIO, "cannot resolve", path)
+
+        # Without the resolved path the key is the one the absolute path gives.
+        expected = updater.card_lock_path(card)
+        if os.path.realpath(card) != os.path.abspath(card):  # the temporary folder is reached by a link
+            self.skipTest("the temporary folder is reached through a link here")
+        key = expected
+
+        real = updater.os.path.realpath
+        updater.os.path.realpath = realpath
+        self.addCleanup(setattr, updater.os.path, "realpath", real)
+        self.assertEqual(updater.card_lock_path(card), key)
+        self.install(card)
+        self.assertEqual([k for k, _m in self.shown[threading.current_thread().name]], ["info"])
+
     def assert_refused_as_unavailable(self, card, before):
         name = threading.current_thread().name
         (kind, message), = self.shown[name]

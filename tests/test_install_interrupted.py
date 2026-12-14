@@ -650,6 +650,32 @@ class TypeConflictTests(unittest.TestCase):
                 self.assertNotIn(path + "/inside.lua", after)
                 self.assertEqual(after["SCRIPTS/RFSUITE/core/main.lua"], "new core")
 
+    def test_a_package_folder_where_the_card_has_bytecode_the_install_removes_first(self):
+        for parts in updater.ENTRY_BYTECODE:
+            path = "/".join(parts)
+            with self.subTest(path=path):
+                (kind, message), _before, after = self.install(path, "folder", "file")
+                self.assertEqual(kind, "info", message)
+                self.assertEqual(after[path + "/inside.lua"], "package folder")
+                self.assertNotIn(path, after)
+                self.assertEqual(after["SCRIPTS/RFSUITE/core/main.lua"], "new core")
+
+    def test_bytecode_in_other_letter_case_counts_as_removed_only_where_the_removal_reaches_it(self):
+        path = "SCRIPTS/FUNCTIONS/RFSBG.LUAC"
+        (kind, message), before, after = self.install(path, "folder", "file")
+        self.assertNotIn(updater.CARD_INCOMPLETE, message)
+        probe = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, probe, True)
+        open(os.path.join(probe, "a"), "w").close()
+        if os.path.exists(os.path.join(probe, "A")):  # the temporary folder the card is made in ignores case
+            self.assertEqual(kind, "info", message)
+            self.assertEqual(after[path + "/inside.lua"], "package folder")
+        else:
+            self.assertEqual(kind, "error", message)
+            self.assertIn(f"'{path}' where the card has a file of that name", message)
+            self.assertIn(updater.CARD_UNCHANGED, message)
+            self.assertEqual(after, before)
+
     def test_a_folder_in_other_letter_case_counts_as_removed_only_where_the_removal_reaches_it(self):
         path = card_path = "SCRIPTS/TOOLS/RFSUITE"
         (kind, message), before, after = self.install(path, "file", "folder", card_path)
@@ -763,6 +789,22 @@ class MountedFolderTests(unittest.TestCase):
         self.assertIn("The folder 'SCRIPTS/TOOLS' in the install folder is on another drive", message)
         self.assertIn(updater.CARD_UNCHANGED, message)
         self.assertEqual(after, before)
+
+    def test_a_mounted_folder_in_a_staging_folder_left_behind_is_not_deleted(self):
+        self.BASE_CARD = dict(type(self).BASE_CARD, **{".rfsuite-install/mnt/kept.txt": "on the other drive",
+                                                      ".rfsuite-install/old.lua": "left behind"})
+        self.mount(".rfsuite-install/mnt")
+        (kind, message), before, after = self.install("WIDGETS/w", None, None)
+        self.assertEqual(kind, "error", message)
+        self.assertIn("The folder '.rfsuite-install/mnt', left by an earlier install, is on another drive", message)
+        self.assertIn(updater.CARD_UNCHANGED, message)
+        self.assertEqual(after, before)  # nothing deleted, the stale staging folder included
+
+    def test_an_ordinary_staging_folder_left_behind_is_removed(self):
+        self.BASE_CARD = dict(type(self).BASE_CARD, **{".rfsuite-install/old.lua": "left behind"})
+        (kind, message), _before, after = self.install("WIDGETS/w", None, None)
+        self.assertEqual(kind, "info", message)
+        self.assertFalse([rel for rel in after if rel.startswith(".rfsuite-install")], after)
 
     def test_a_mounted_folder_the_package_does_not_write_into_installs(self):
         self.mount("SOUNDS")
@@ -917,6 +959,12 @@ class CardLockTests(unittest.TestCase):
         self.assertNotEqual(updater.card_lock_path(self.card("other")), key)
         if os.altsep is None and os.sep != "\\":  # a backslash is part of a folder name here
             self.assertNotEqual(updater.card_lock_path(card + "\\"), key)
+        link = os.path.join(self.work, "link")
+        try:
+            os.symlink(card, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            return  # no symbolic links here
+        self.assertEqual(updater.card_lock_path(link), key)
 
     def assert_refused_as_unavailable(self, card, before):
         name = threading.current_thread().name

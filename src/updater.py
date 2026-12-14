@@ -467,12 +467,12 @@ class CardLockUnavailable(Exception):
 
 
 def card_lock_path(target_root: str) -> str:
-    """The lock file for a card, named by the user and the card's normalised absolute path.
+    """The lock file for a card, named by the user and the card's resolved path, links followed.
 
     The user's id is part of the name where the system has one: in a shared temporary folder a
     lock file another account left behind could not be opened, and would refuse every install.
     """
-    key = os.path.normcase(os.path.abspath(target_root)).rstrip(os.sep + (os.altsep or "")) or os.sep
+    key = os.path.normcase(os.path.realpath(target_root)).rstrip(os.sep + (os.altsep or "")) or os.sep
     digest = hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()[:16]
     user = f"{os.getuid()}-" if hasattr(os, "getuid") else ""
     return os.path.join(CARD_LOCK_DIR or tempfile.gettempdir(), f"rfsuite-updater-{user}{digest}.lock")
@@ -577,6 +577,25 @@ def stage_on_card(stage_dir: str, target_root: str, copy_tree, log=lambda _messa
     return staging
 
 
+def stale_staging_on_another_device(target_root: str) -> Optional[str]:
+    """The folder in a staging folder left by an earlier install that is on another device than the
+    install folder, or None. Asked before that staging folder is deleted, so that a mount there does
+    not lose the files of the other drive. A place that cannot be read raises.
+    """
+    staging = os.path.join(target_root, CARD_STAGING_FOLDER)
+    if not os.path.isdir(staging) or os.path.islink(staging):
+        return None
+    device = device_of(target_root)
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    for folder, _subfolders, _files in os.walk(staging, onerror=fail):
+        if device_of(folder) != device:
+            return os.path.relpath(folder, target_root).replace(os.sep, "/")
+    return None
+
+
 def type_conflict(staging: str, target_root: str) -> Optional[tuple]:
     """(path, "file" or "folder" on the card) where the move would put a staged file onto a folder or a
     staged folder onto a file, or None.
@@ -584,15 +603,17 @@ def type_conflict(staging: str, target_root: str) -> Optional[tuple]:
     Walks the staged tree the way move_staged_into_place moves it and asks the card for each place,
     so it runs before the installed suite is touched. A place that is a folder remove_previous_code
     removes first is free when the move reaches it: a staged folder there is moved whole and not
-    looked into, a staged file is no conflict. A place that cannot be read raises.
+    looked into, a staged file is no conflict. The same holds for an entry's bytecode file, which
+    remove_previous_code deletes first. A place that cannot be read raises.
     """
-    def removed_first(rel: tuple) -> bool:
-        """Whether rel is, on this card, the folder remove_previous_code removes under its own name."""
-        for parts in REMOVED_CODE_FOLDERS:
+    def removed_first(rel: tuple, on_card: str) -> bool:
+        """Whether rel is, on this card, what remove_previous_code removes under its own name."""
+        removed_paths, exists = (REMOVED_CODE_FOLDERS, os.path.isdir) if on_card == "folder" else (ENTRY_BYTECODE, os.path.isfile)
+        for parts in removed_paths:
             if tuple(part.lower() for part in parts) != tuple(part.lower() for part in rel):
                 continue
             removed = os.path.join(target_root, *parts)
-            if not os.path.isdir(removed):
+            if not exists(removed):
                 return False
             return tuple(rel) == parts or os.path.samefile(removed, os.path.join(target_root, *rel))
         return False
@@ -607,7 +628,7 @@ def type_conflict(staging: str, target_root: str) -> Optional[tuple]:
         on_card = kind(os.path.join(target_root, *rel))
         if on_card is None:
             return None  # moved whole, nothing in the way
-        if on_card == "folder" and removed_first(rel):
+        if removed_first(rel, on_card):
             return None
         staged = os.path.join(staging, *rel)
         if kind(staged) == "folder":
@@ -2007,6 +2028,11 @@ class RFSuiteUpdaterApp:
 
             # Step 5: Copy the package onto the card beside the installed suite, which stays complete.
             self.log(f"Copying files to the card: {target_root}")
+            mounted = stale_staging_on_another_device(target_root)
+            if mounted is not None:  # refused before `staging` is set, so the cleanup leaves it alone
+                raise ValueError(f"The folder '{mounted}', left by an earlier install, is on another drive or "
+                                 "file system, mounted into the install folder. The installer would delete it. "
+                                 "Unmount or remove it, then install again.")
             staging = os.path.join(target_root, CARD_STAGING_FOLDER)  # known before the copy, for the cleanup
             copying_to_card = True
             stage_on_card(stage_out_dir, target_root, self._merge_copy_tree, self.log)

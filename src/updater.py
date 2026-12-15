@@ -95,6 +95,18 @@ def fetch_latest_updater_release(timeout: float = 8) -> Optional[Tuple[str, str]
 # radio (e.g. C:\SCRIPTS), so it must sit alongside several of these.
 RADIO_ROOT_HINTS = ("IMAGES", "LOGS", "MODELS", "RADIO", "SCREENSHOTS", "SOUNDS", "TEMPLATES", "THEMES", "WIDGETS")
 AUTO_DETECT_MIN_HINTS = 3
+# Where Linux mounts a card: /media/<label>, /media/<user>/<label>, /run/media/<user>/<label>,
+# /mnt/<name> (under WSL /mnt/<drive letter>), and on a Chromebook /mnt/chromeos/removable/<label>.
+# The scan looks this many levels below each base and never descends into a card it found, so a
+# data disk mounted there is not walked.
+LINUX_MOUNT_BASES = ("/media", "/run/media", "/mnt", "/mnt/chromeos/removable")
+LINUX_SCAN_DEPTH = 2
+# Network shares are skipped: a card is never one, and a share that is down can block every look.
+# The match is by mount point (a share mounted below a local folder may still be looked at once).
+NETWORK_FS_TYPES = frozenset((
+    "nfs", "nfs4", "cifs", "smb3", "smbfs", "ncpfs", "afs", "ceph", "glusterfs",
+    "davfs", "fuse.davfs2", "fuse.sshfs", "fuse.rclone", "fuse.gvfsd-fuse",
+))
 
 
 # Where the suite's code and the pilot's data sit on the card, by suite version. The newer layout comes
@@ -867,19 +879,109 @@ class RadioDetector:
                         label = f"{item} (Radio)" if is_radio else item
                         candidates.append((path, label, score, is_radio))
         else:  # Linux
-            search_paths = ["/media", "/run/media", "/mnt"]
-            for base in search_paths:
-                if os.path.exists(base):
-                    for root, dirs, _ in os.walk(base):
-                        for d in dirs:
-                            path = os.path.join(root, d)
-                            is_radio, score = cls.is_likely_radio_root(path)
-                            if is_radio:
-                                candidates.append((path, f"{d} (Radio)", score, is_radio))
+            candidates.extend(cls.scan_linux_mounts())
 
         # Detected radios first, then highest score
         candidates.sort(key=lambda x: (x[3], x[2]), reverse=True)
         return candidates
+
+    @staticmethod
+    def network_mount_points(mounts_text: str) -> List[str]:
+        """Mount points of network file systems in /proc/mounts text."""
+        points = []
+        for line in mounts_text.splitlines():
+            fields = line.split()
+            if len(fields) >= 3 and fields[2] in NETWORK_FS_TYPES:
+                # The kernel writes space, tab, newline and backslash as \040, \011, \012, \134.
+                points.append(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[1]))
+        return points
+
+    @classmethod
+    def scan_linux_mounts(cls, bases=LINUX_MOUNT_BASES, depth: int = LINUX_SCAN_DEPTH,
+                          mounts_text: Optional[str] = None) -> List[Tuple[str, str, int, bool]]:
+        """Radios up to `depth` levels below each base; a found card is not entered, a network share not looked at."""
+        if mounts_text is None:
+            try:
+                with open("/proc/mounts", encoding="utf-8", errors="replace") as f:
+                    mounts_text = f.read()
+            except OSError:
+                mounts_text = ""
+        # A network root file system ("/", a diskless machine) does not make every folder a share.
+        network = [m.rstrip("/") for m in cls.network_mount_points(mounts_text) if m.rstrip("/")]
+
+        def on_network_share(path: str) -> bool:
+            return any(path == m or path.startswith(m + "/") for m in network)
+
+        found = []
+        # The same card under two names, as when /media links to /run/media: listed once, under the
+        # name it was first found by. Every name it was found under still counts as a card below.
+        found_real = set()
+        card_paths = []
+
+        def in_found_card(path: str) -> bool:
+            # A card, or a folder on it, reached again from a base nested in another base.
+            return any(path == c or path.startswith(c.rstrip(os.sep) + os.sep) for c in card_paths)
+
+        def linked_below_outer_base(base: str) -> bool:
+            # A base inside another base (/mnt/chromeos/removable in /mnt) is reached only the way the
+            # walk would reach it: through no symbolic link below the outer base. The outer base itself
+            # may be a link (some systems link /media or /mnt elsewhere).
+            for outer in bases:
+                outer = outer.rstrip(os.sep)
+                if not outer or not base.startswith(outer + os.sep):
+                    continue
+                path = outer
+                for part in base[len(outer) + 1:].split(os.sep):
+                    if part:
+                        path = os.path.join(path, part)
+                        if os.path.islink(path):
+                            return True
+            return False
+
+        for base in bases:
+            if linked_below_outer_base(base):
+                continue
+            if on_network_share(base):
+                continue
+            # /proc/mounts names a share by its resolved path: where /mnt links to /var/mnt, a share
+            # at /mnt/nas is listed as /var/mnt/nas. The walk follows no links below the base, so a
+            # folder's resolved path is the base's resolved path plus the rest of its own.
+            prefix = base.rstrip(os.sep)
+            real_prefix = os.path.realpath(base).rstrip(os.sep)
+            pending = [(base, 0)]
+            while pending:
+                path, level = pending.pop()
+                if (on_network_share(path) or on_network_share(real_prefix + path[len(prefix):])
+                        or in_found_card(path)):
+                    continue
+                if level > 0:
+                    is_radio, score = cls.is_likely_radio_root(path)
+                    if is_radio:
+                        card_paths.append(path)
+                        real = os.path.realpath(path)
+                        if real not in found_real:
+                            found_real.add(real)
+                            found.append((path, f"{os.path.basename(path)} (Radio)", score, True))
+                        continue
+                if level >= depth:
+                    continue
+                children = []
+                try:
+                    with os.scandir(path) as entries:
+                        for entry in entries:
+                            if entry.name.startswith("."):
+                                continue  # never a card: a trash, or what an install cut short left on one
+                            try:
+                                # Symbolic links are not followed: a link back up the tree would never end.
+                                if entry.is_dir(follow_symlinks=False):
+                                    children.append(entry.path)
+                            except OSError:
+                                pass  # this entry only; its siblings are still looked at
+                except OSError:
+                    continue  # missing, or another user's folder under /media
+                children.sort()
+                pending.extend((child, level + 1) for child in reversed(children))
+        return found
 
 
 class RFSuiteUpdaterApp:
@@ -1155,8 +1257,37 @@ class RFSuiteUpdaterApp:
             self.log(f"Selected local ZIP: {filename}")
 
     def refresh_drives(self):
+        """Scan for drives off the UI thread; a slow or hanging drive cannot freeze the window."""
+        self._drive_scan_id = getattr(self, "_drive_scan_id", 0) + 1
+        scan_id = self._drive_scan_id
+        if not hasattr(self, "_drive_writes"):
+            # Counts every change of the drive field, so a pick during the scan is seen even when
+            # the user ends up on the drive that was selected when the scan started.
+            self._drive_writes = 0
+            self.selected_drive.trace_add("write", lambda *_: setattr(self, "_drive_writes", self._drive_writes + 1))
+        chosen_before = self._drive_writes
+        self._writes_at_scan_start = chosen_before
         self.log("Scanning for EdgeTX radio drives...")
-        candidates = RadioDetector.get_candidate_drives()
+
+        def _scan():
+            candidates = []
+            try:
+                candidates = RadioDetector.get_candidate_drives()
+            except Exception as exc:
+                self.log(f"Drive scan failed: {exc}")
+            finally:
+                try:
+                    self.root.after(0, lambda: self._apply_drive_scan(scan_id, chosen_before, candidates))
+                except (RuntimeError, tk.TclError):
+                    pass  # the window was closed while the scan ran
+
+        threading.Thread(target=_scan, daemon=True).start()
+
+    def _apply_drive_scan(self, scan_id: int, chosen_before: int, candidates):
+        if scan_id != self._drive_scan_id:
+            return  # a newer scan was started; its result follows
+        radios = sum(1 for c in candidates if c[3])
+        self.log(f"Drive scan done: {len(candidates)} drive(s), {radios} detected as a radio.")
         options = []
         best_path = None
 
@@ -1174,6 +1305,8 @@ class RFSuiteUpdaterApp:
                 best_path = path
 
         self.drive_combo["values"] = options
+        if self._drive_writes != chosen_before:
+            return  # the user picked a drive while the scan ran; keep it
         if best_path:
             self.selected_drive.set(best_path)
             self.log(f"Auto-detected Radio SD Card at: {best_path}")
@@ -1453,6 +1586,14 @@ class RFSuiteUpdaterApp:
         target_root = self.selected_drive.get().strip()
         if not target_root or not os.path.exists(target_root):
             messagebox.showerror("Error", "Please select a valid Radio SD Card target folder.")
+            return
+
+        # No write to the field since the scan started: its result, which always writes it, is still to
+        # come and may name another drive. A drive picked in the meantime is a write, and stays.
+        at_scan_start = getattr(self, "_writes_at_scan_start", None)
+        if at_scan_start is not None and at_scan_start == self._drive_writes:
+            messagebox.showinfo("Please wait", "The search for drives is still running and may select another drive. "
+                                               "Wait until it is done, or pick the drive yourself.")
             return
 
         selected_lang = self.selected_language.get().strip() or "de"

@@ -1647,9 +1647,12 @@ class RFSuiteUpdaterApp:
 
     def _run_installer_worker(self, target_root: str, download_url: Optional[str], local_zip_path: Optional[str], is_branch: bool, language: str):
         import tempfile
-        temp_dir = tempfile.mkdtemp(prefix="rfsuite_updater_")
+        temp_dir = None
 
         try:
+            # Inside the try, so that a failure to create it reaches the pilot like any other.
+            temp_dir = tempfile.mkdtemp(prefix="rfsuite_updater_")
+
             # Step 1: Obtain ZIP
             if download_url:
                 zip_dest = os.path.join(temp_dir, "package.zip")
@@ -1730,11 +1733,14 @@ class RFSuiteUpdaterApp:
             self.root.after(0, lambda: messagebox.showinfo("Success", f"Rotorflight Lua EdgeTX Suite ({language}) was successfully installed!"))
 
         except Exception as e:
-            self.log(f"❌ Error during installation: {e}")
-            self.set_status(f"Installation failed: {e}", is_error=True)
-            self.root.after(0, lambda: messagebox.showerror("Installation Failed", str(e)))
+            # Bound now: Python deletes `e` when this block ends, before the dialog callback runs.
+            message = str(e) or type(e).__name__
+            self.log(f"❌ Error during installation: {message}")
+            self.set_status(f"Installation failed: {message}", is_error=True)
+            self.root.after(0, lambda: messagebox.showerror("Installation Failed", message))
         finally:
-            shutil.rmtree(temp_dir, ignore_errors=True)
+            if temp_dir:
+                shutil.rmtree(temp_dir, ignore_errors=True)
             self.root.after(0, self.progress_bar.stop)
             self.root.after(0, lambda: self.install_btn.configure(state="normal"))
 

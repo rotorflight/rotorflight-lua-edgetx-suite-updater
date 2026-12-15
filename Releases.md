@@ -1,3 +1,7 @@
+# 1.0.5
+
+- (in progress)
+
 # 1.0.4
 
 - An install that is cut short while it copies no longer costs you the installed suite. The new version is first copied into a folder `.rfsuite-install` on the card, and the installed suite is replaced only when that copy is complete. If the card runs full or is pulled while copying, the suite on it stays as it was.

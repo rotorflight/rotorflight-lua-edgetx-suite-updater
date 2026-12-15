@@ -104,6 +104,25 @@ jobs:
         run: |
           python -m PyInstaller --onefile updater.py --name rotorflight-lua-edgetx-suite-updater
 
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Check the built updater starts and reports its version
+        shell: bash
+        # A windowed build that fails at start shows an error dialog and waits.
+        timeout-minutes: 2
+        run: |
+          BIN="src/dist/rotorflight-lua-edgetx-suite-updater"
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            BIN="${BIN}.exe"
+          elif [ -d "${BIN}.app" ]; then
+            # The app bundle is what the macOS package ships.
+            BIN="${BIN}.app/Contents/MacOS/rotorflight-lua-edgetx-suite-updater"
+          fi
+          REPORTED="$("${BIN}" --version | tr -d '\r')"
+          echo "Built as '${GIT_VER}', ${BIN} reports '${REPORTED}'"
+          test "${REPORTED}" = "${GIT_VER}"
+
       - name: Package updater (macOS)
         if: runner.os == 'macOS'
         shell: bash

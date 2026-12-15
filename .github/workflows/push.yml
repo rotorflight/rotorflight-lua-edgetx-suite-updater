@@ -156,6 +156,21 @@ jobs:
           echo "ART_NAME=${ART_NAME}" >> $GITHUB_ENV
           echo "ART_PATH=${ART_PATH}" >> $GITHUB_ENV
 
+      - name: Check the built updater verifies HTTPS with the certificates it ships (macOS/Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        # The request has its own 15 s timeout; this ends a start that never returns.
+        timeout-minutes: 2
+        env:
+          # OpenSSL's own certificate locations point nowhere, as on a pilot's machine that lacks
+          # the build machine's: the check passes only with the certificates the app carries.
+          SSL_CERT_FILE: /nonexistent/cert.pem
+          SSL_CERT_DIR: /nonexistent/certs
+        run: |
+          BIN=src/dist/rotorflight-lua-edgetx-suite-updater
+          if [ -d "${BIN}.app" ]; then BIN="${BIN}.app/Contents/MacOS/rotorflight-lua-edgetx-suite-updater"; fi
+          "${BIN}" --check-tls
+
       - name: Upload updater artifact
         uses: actions/upload-artifact@v4
         with:

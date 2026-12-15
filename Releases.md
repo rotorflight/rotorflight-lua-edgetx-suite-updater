@@ -1,6 +1,14 @@
 # 1.0.4
 
-- (in progress)
+- An install that is cut short while it copies no longer costs you the installed suite. The new version is first copied into a folder `.rfsuite-install` on the card, and the installed suite is replaced only when that copy is complete. If the card runs full or is pulled while copying, the suite on it stays as it was.
+- For this, the card needs free space for one more copy of the suite: about 30 MB for suite 0.3.0 on a card with 4 KB clusters, about 90 MB with 32 KB clusters. When the card runs full, the message says about how much this install needs.
+- When an install fails, a message now shows the cause and says whether the suite on the card was changed. Before, only the status line and the log showed the cause.
+- Closing the window during an install asks first and says what is on the card at that moment.
+- While one updater window installs onto a card, a second one of the same user account refuses to install onto it.
+- Before the installed suite is touched, an install stops if the package does not fit the card: a file where the card has a folder of that name or the other way round, or a folder of another drive mounted into the install folder. Mounts inside the install folder are not supported.
+- Mac and Linux: the version list loads on computers where it stayed empty with an SSL error. The app now brings its own certificates for the connection to GitHub. On Linux this concerned systems such as Fedora.
+- Linux: the window no longer freezes at start while it looks for the radio. The search now goes two folders deep below `/media`, `/run/media` and `/mnt` and skips network shares. A card mounted elsewhere is chosen with *Browse...*.
+- On Windows, macOS and Linux the search for drives runs in the background, so a slow drive no longer blocks the window. A drive you pick while it runs stays selected. If you press *Install* before the search is done, the updater asks you to wait or to pick the drive yourself.
 
 # 1.0.3
 

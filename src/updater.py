@@ -969,6 +969,8 @@ class RadioDetector:
                 try:
                     with os.scandir(path) as entries:
                         for entry in entries:
+                            if entry.name.startswith("."):
+                                continue  # never a card: a trash, or what an install cut short left on one
                             try:
                                 # Symbolic links are not followed: a link back up the tree would never end.
                                 if entry.is_dir(follow_symlinks=False):
@@ -1264,6 +1266,7 @@ class RFSuiteUpdaterApp:
             self._drive_writes = 0
             self.selected_drive.trace_add("write", lambda *_: setattr(self, "_drive_writes", self._drive_writes + 1))
         chosen_before = self._drive_writes
+        self._writes_at_scan_start = chosen_before
         self.log("Scanning for EdgeTX radio drives...")
 
         def _scan():
@@ -1583,6 +1586,14 @@ class RFSuiteUpdaterApp:
         target_root = self.selected_drive.get().strip()
         if not target_root or not os.path.exists(target_root):
             messagebox.showerror("Error", "Please select a valid Radio SD Card target folder.")
+            return
+
+        # No write to the field since the scan started: its result, which always writes it, is still to
+        # come and may name another drive. A drive picked in the meantime is a write, and stays.
+        at_scan_start = getattr(self, "_writes_at_scan_start", None)
+        if at_scan_start is not None and at_scan_start == self._drive_writes:
+            messagebox.showinfo("Please wait", "The search for drives is still running and may select another drive. "
+                                               "Wait until it is done, or pick the drive yourself.")
             return
 
         selected_lang = self.selected_language.get().strip() or "de"

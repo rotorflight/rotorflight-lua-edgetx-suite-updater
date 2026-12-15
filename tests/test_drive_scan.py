@@ -88,6 +88,19 @@ class ScanLinuxMountsTest(unittest.TestCase):
         self.assertEqual(found, [card])
         self.assertNotIn(os.path.join(card, "BACKUP"), checked)
 
+    def test_a_hidden_folder_is_not_a_card(self):
+        # A copy of card folders in a hidden folder: a trash, or an install cut short on a card that
+        # is mounted at the base itself and so is not looked at.
+        for hidden in (".rfsuite-install", ".Trash-1000"):
+            for folder in ("SCRIPTS", "SOUNDS", "TEMPLATES", "WIDGETS"):
+                os.makedirs(os.path.join(self.mnt, hidden, folder))
+        make_card(os.path.join(self.mnt, ".hidden-card"))
+        card = os.path.join(self.mnt, "TX16S")
+        make_card(card)
+        found, checked = self.scan()
+        self.assertEqual(found, [card])
+        self.assertEqual([path for path in checked if os.path.basename(path).startswith(".")], [])
+
     def test_a_network_share_is_not_looked_at(self):
         # A share that is down can block every look, so not even its mount point is checked.
         share = os.path.join(self.mnt, "nas")
@@ -518,6 +531,64 @@ class RefreshDrivesTest(unittest.TestCase):
         self.assertIn("Drive scan failed: device gone", app.lines)
         self.assertIn("Drive scan done: 0 drive(s), 0 detected as a radio.", app.lines)
         self.assertEqual(app.selected_drive.value, "")
+
+
+class InstallDuringScanTest(unittest.TestCase):
+    """Install pressed while a drive scan runs: never onto a drive the scan is about to replace."""
+
+    def setUp(self):
+        self.old, self.other = tempfile.mkdtemp(), tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.old, True)
+        self.addCleanup(shutil.rmtree, self.other, True)
+        self.zip = os.path.join(self.old, "package.zip")
+        open(self.zip, "w").close()
+
+    def press(self, picked=None, finish=False):
+        """Refresh with the old drive in the field, then Install; returns (targets installed to, messages)."""
+        app = FakeApp()
+        app.selected_drive.value = self.old
+        app.selected_language, app.is_local_mode, app.local_zip_path = Var("en"), Var(True), Var(self.zip)
+        app.install_btn = app.progress_bar = mock.Mock()
+        app.set_status = lambda *_args, **_kw: None
+        app.install_phase = None
+        installed, messages, release = [], [], threading.Event()
+        app._run_installer_worker = lambda target, *_args: installed.append(target)
+
+        def scan():
+            release.wait(60)  # the timeout only ends a broken run
+            return [(self.other, "TX16S (Radio)", 20, True)]
+
+        boxes = mock.Mock(showinfo=lambda _t, m, **_kw: messages.append(m), showerror=lambda _t, m, **_kw: messages.append(m))
+        threads = threading.enumerate()
+        with mock.patch.object(Detector, "get_candidate_drives", side_effect=scan), \
+                mock.patch.object(updater, "messagebox", boxes):
+            app.refresh_drives()
+            try:
+                if picked:
+                    app.selected_drive.set(picked)
+                if finish:
+                    release.set()
+                    self.assertTrue(app.root.wait_for(2))
+                    app.root.run_pending()
+                App.start_install_async(app)
+            finally:
+                release.set()
+            for thread in threading.enumerate():
+                if thread not in threads:
+                    thread.join(10)
+        return installed, messages
+
+    def test_the_install_waits_for_the_scan(self):
+        installed, messages = self.press()
+        self.assertEqual(installed, [])
+        self.assertEqual(len(messages), 1)
+        self.assertIn("search for drives is still running", messages[0])
+
+    def test_a_drive_picked_during_the_scan_can_be_installed_to(self):
+        self.assertEqual(self.press(picked=self.old), ([self.old], []))
+
+    def test_after_the_scan_the_install_goes_to_the_drive_it_selected(self):
+        self.assertEqual(self.press(finish=True), ([self.other], []))
 
 
 if __name__ == "__main__":

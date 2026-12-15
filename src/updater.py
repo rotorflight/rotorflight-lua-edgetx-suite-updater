@@ -6,11 +6,14 @@ A desktop utility to download, install, and update the Rotorflight Lua suite for
 
 import array
 import bisect
+import errno
 import os
 import sys
 import json
 import hashlib
 import shutil
+import tempfile
+from stat import S_ISDIR
 import zipfile
 import threading
 import platform
@@ -306,13 +309,17 @@ def write_build_identity(stage_dir: str, staging_core: str, version: str) -> str
     return identity
 
 
+# The folders remove_previous_code empties before the new package is moved into place.
+REMOVED_CODE_FOLDERS = CODE_FOLDERS + (("SCRIPTS", "TOOLS", "rfsuite"),)
+
+
 def remove_previous_code(target_root: str, log=lambda _message: None) -> None:
     """Removes the suite's code from a card, in every layout, and leaves the pilot's data alone.
 
     A folder that cannot be removed raises: new files merged into a partly removed one would run
     beside the previous version's.
     """
-    for parts in CODE_FOLDERS + (("SCRIPTS", "TOOLS", "rfsuite"),):
+    for parts in REMOVED_CODE_FOLDERS:
         folder = os.path.join(target_root, *parts)
         if os.path.isdir(folder):
             log(f"Cleaning previous installation in {'/'.join(parts)}...")
@@ -371,6 +378,385 @@ def drop_packaged_data(stage_dir: str, log=lambda _message: None) -> None:
         if os.path.isdir(folder):
             log(f"Leaving the pilot's data alone: not copying {'/'.join(parts)}...")
             shutil.rmtree(folder)
+
+
+# Where an install copies the package on the card before it replaces the installed suite. EdgeTX
+# opens only its own named folders (SCRIPTS, WIDGETS, TEMPLATES, ...), so a folder here is not loaded.
+CARD_STAGING_FOLDER = ".rfsuite-install"
+
+# What the pilot is told about the card when an install fails.
+CARD_UNCHANGED = "The suite on the card was not changed."
+CARD_INCOMPLETE = ("The suite on the card may now be incomplete and may not start on the radio. "
+                   "Run the install again before you fly.")
+CARD_NEW_COMPLETE = ("The new suite is complete on the card, but some files of the previous one "
+                     "may be left beside it.")
+
+
+# The cluster size assumed where the card's own cannot be read: the usual FAT32 one of an SDHC card.
+DEFAULT_CLUSTER_SIZE = 32 * 1024
+
+
+def card_cluster_size(path: str) -> Optional[int]:
+    """The allocation unit of the file system that holds `path`, or None where it cannot be read.
+
+    On Windows the volume is looked up from the path itself, so a card mounted into a folder of
+    another drive answers for the card, not for that drive.
+    """
+    try:
+        if os.name == "nt":
+            import ctypes
+            volume = ctypes.create_unicode_buffer(1024)
+            if not ctypes.windll.kernel32.GetVolumePathNameW(os.path.abspath(path), volume, len(volume)):
+                return None
+            sectors, sector_size, free_clusters, total_clusters = (ctypes.c_ulong() for _ in range(4))
+            if ctypes.windll.kernel32.GetDiskFreeSpaceW(
+                    volume.value, ctypes.byref(sectors), ctypes.byref(sector_size),
+                    ctypes.byref(free_clusters), ctypes.byref(total_clusters)):
+                size = sectors.value * sector_size.value
+                return size or None
+            return None
+        stat = os.statvfs(path)
+        return stat.f_frsize or stat.f_bsize or None
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def _directory_entries(name: str) -> int:
+    """32-byte directory entries a name takes: FAT (a short entry plus long-name entries of 13
+    characters) or exFAT (two entries plus name entries of 15 characters), whichever is more.
+    Both count UTF-16 units, so a character outside the basic plane counts twice."""
+    units = len(name.encode("utf-16-le", "surrogatepass")) // 2
+    return max(1 + -(-units // 13), 2 + -(-units // 15))
+
+
+def space_needed_on_card(stage_dir: str, cluster: int) -> int:
+    """Bytes the staged package takes on a card with this cluster size.
+
+    Every file takes whole clusters, and every folder the clusters its directory entries fill, so
+    many small files with long names need far more than their data. A folder that cannot be read
+    raises rather than making the figure too small.
+    """
+    def unreadable(error):
+        raise error
+
+    total = 0
+    for root, dirs, files in os.walk(stage_dir, onerror=unreadable):
+        entries = 2 + sum(_directory_entries(name) for name in dirs + files)  # with "." and ".."
+        total += max(1, -(-entries * 32 // cluster)) * cluster
+        for name in files:
+            size = os.path.getsize(os.path.join(root, name))
+            total += -(-size // cluster) * cluster
+    return total
+
+
+def is_disk_full(error: BaseException) -> bool:
+    """Whether an error is a full file system; Windows reports one of its two codes as EINVAL."""
+    return getattr(error, "errno", None) == errno.ENOSPC or getattr(error, "winerror", None) in (39, 112)
+
+
+def card_space_message(stage_dir: str, target_root: str, log=lambda _message: None) -> str:
+    """What the pilot is told when the copy onto the card ran out of space."""
+    cluster = card_cluster_size(target_root)
+    measured = cluster is not None
+    needed = space_needed_on_card(stage_dir, cluster or DEFAULT_CLUSTER_SIZE)
+    mb = -(-needed // (1024 * 1024))
+    log(f"Space this package needs on the card: {mb} MB "
+        f"({'cluster size ' + str(cluster) if measured else 'cluster size unknown, assumed ' + str(DEFAULT_CLUSTER_SIZE)} bytes).")
+    return (f"This install needs about {mb} MB of free space on the card, because the new version is "
+            "copied next to the installed one before it replaces it. Free up that much space, then "
+            "install again.")
+
+
+# Where the per-card install locks are kept; None means the system's temporary folder.
+CARD_LOCK_DIR = None
+
+
+class CardBusy(Exception):
+    """Another updater on this PC is installing onto the same card."""
+
+
+class CardLockUnavailable(Exception):
+    """The install lock could not be taken for another reason than another updater holding it."""
+
+
+def card_lock_path(target_root: str) -> str:
+    """The lock file for a card, named by the user and the card's resolved path, links followed.
+
+    The user's id is part of the name where the system has one: in a shared temporary folder a
+    lock file another account left behind could not be opened, and would refuse every install.
+    A path the system cannot resolve keeps its absolute form, so the lock can still be taken.
+    """
+    try:
+        resolved = os.path.realpath(target_root)
+    except (OSError, ValueError):
+        resolved = os.path.abspath(target_root)
+    key = os.path.normcase(resolved).rstrip(os.sep + (os.altsep or "")) or os.sep
+    digest = hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    user = f"{os.getuid()}-" if hasattr(os, "getuid") else ""
+    return os.path.join(CARD_LOCK_DIR or tempfile.gettempdir(), f"rfsuite-updater-{user}{digest}.lock")
+
+
+def _lock_unavailable(path, error) -> CardLockUnavailable:
+    where = path or "in the temporary folder"
+    reason = getattr(error, "strerror", None) or str(error) or type(error).__name__
+    return CardLockUnavailable(f"The updater could not take its install lock {where} ({reason}). "
+                               "It needs to create and write that file to install. "
+                               "This updater has not changed anything on the card.")
+
+
+def acquire_card_lock(target_root: str, log=lambda _message: None):
+    """Takes the lock for a card and returns its open file.
+
+    The operating system holds the lock until the file is closed or the process ends, so an updater
+    that crashes or is closed leaves no lock behind. A lock another updater holds raises CardBusy.
+    Any other failure -- the lock file cannot be made or opened, or the lock call fails for another
+    reason -- raises CardLockUnavailable, so two installs can never share the card unguarded. Which
+    call failed decides, not the error number alone: Windows reports a refused open and a held lock
+    with the same one.
+    The file is never deleted: removing it could let a third updater lock a new file of that name.
+    """
+    path = None
+    try:
+        path = card_lock_path(target_root)
+        handle = open(path, "a+b")
+    except OSError as error:
+        log(f"Could not open the install lock {path}: {error}")
+        raise _lock_unavailable(path, error)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        handle.close()
+        held = (errno.EACCES,) if os.name == "nt" else (errno.EAGAIN, errno.EWOULDBLOCK)
+        if error.errno not in held:
+            log(f"Could not lock {path}: {error}")
+            raise _lock_unavailable(path, error)
+        raise CardBusy("Another updater is installing onto this card. Wait for it to finish, then install "
+                       "again. This updater has not changed anything on the card.")
+    return handle
+
+
+def release_card_lock(handle) -> None:
+    if handle is None:
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass  # closing the file below releases it as well
+    finally:
+        handle.close()
+
+
+class InstallClosed(Exception):
+    """The window was closed during an install, before the install began to replace the suite."""
+
+
+def stage_on_card(stage_dir: str, target_root: str, copy_tree, log=lambda _message: None) -> str:
+    """Copies the package into a staging folder on the card and returns its path.
+
+    This is the long part of an install. It runs while the installed suite is still complete, so a
+    card that fills up or is pulled here, or a window closed here, leaves that suite as it was. A
+    staging folder left by an earlier install is removed first; one that cannot be removed raises.
+
+    A package whose top level holds an entry that is the staging folder itself on this card is
+    refused before the installed suite is touched: moving it into place would collide with the
+    staging folder. The card is asked, not the name, because FAT ignores case, drops a trailing dot
+    and also finds a folder by its short 8.3 name.
+    """
+    staging = os.path.join(target_root, CARD_STAGING_FOLDER)
+    if os.path.lexists(staging):
+        log("Removing the staging folder an earlier install left on the card...")
+        shutil.rmtree(staging)
+    copy_tree(stage_dir, staging)
+    name = entry_that_is_the_staging_folder(staging, target_root)
+    if name is not None:
+        raise ValueError(f"The package has an entry '{name}' at its top level that is the same, on this card, "
+                         f"as '{CARD_STAGING_FOLDER}', the folder this installer uses for its own copy. Remove "
+                         "that entry from the package, then install again.")
+    conflict = type_conflict(staging, target_root)
+    if conflict is not None:
+        path, on_card = conflict
+        in_package = "folder" if on_card == "file" else "file"
+        raise ValueError(f"The package has a {in_package} '{path}' where the card has a {on_card} of that name. "
+                         "Remove or rename it in the package, then install again.")
+    mounted = folder_on_another_device(staging, target_root)
+    if mounted is not None:
+        raise ValueError(f"The folder '{mounted}' in the install folder is on another drive or file system, "
+                         "mounted into it. The installer moves the package into place and cannot move files "
+                         "onto another drive. Install into a folder without a mounted folder inside it.")
+    return staging
+
+
+def stale_staging_on_another_device(target_root: str) -> Optional[str]:
+    """The folder in a staging folder left by an earlier install that is on another device than the
+    install folder, or None. Asked before that staging folder is deleted, so that a mount there does
+    not lose the files of the other drive. A place that cannot be read raises.
+    """
+    staging = os.path.join(target_root, CARD_STAGING_FOLDER)
+    if not os.path.isdir(staging) or os.path.islink(staging):
+        return None
+    device = device_of(target_root)
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    for folder, _subfolders, _files in os.walk(staging, onerror=fail):
+        if device_of(folder) != device:
+            return os.path.relpath(folder, target_root).replace(os.sep, "/")
+    return None
+
+
+def type_conflict(staging: str, target_root: str) -> Optional[tuple]:
+    """(path, "file" or "folder" on the card) where the move would put a staged file onto a folder or a
+    staged folder onto a file, or None.
+
+    Walks the staged tree the way move_staged_into_place moves it and asks the card for each place,
+    so it runs before the installed suite is touched. A place that is a folder remove_previous_code
+    removes first is free when the move reaches it: a staged folder there is moved whole and not
+    looked into, a staged file is no conflict. The same holds for an entry's bytecode file, which
+    remove_previous_code deletes first. A place that cannot be read raises.
+    """
+    def removed_first(rel: tuple, on_card: str) -> bool:
+        """Whether rel is, on this card, what remove_previous_code removes under its own name."""
+        removed_paths, exists = (REMOVED_CODE_FOLDERS, os.path.isdir) if on_card == "folder" else (ENTRY_BYTECODE, os.path.isfile)
+        for parts in removed_paths:
+            if tuple(part.lower() for part in parts) != tuple(part.lower() for part in rel):
+                continue
+            removed = os.path.join(target_root, *parts)
+            if not exists(removed):
+                return False
+            return tuple(rel) == parts or os.path.samefile(removed, os.path.join(target_root, *rel))
+        return False
+
+    def kind(path: str) -> Optional[str]:
+        try:
+            return "folder" if S_ISDIR(os.lstat(path).st_mode) else "file"
+        except FileNotFoundError:
+            return None
+
+    def walk(rel: tuple) -> Optional[tuple]:
+        on_card = kind(os.path.join(target_root, *rel))
+        if on_card is None:
+            return None  # moved whole, nothing in the way
+        if removed_first(rel, on_card):
+            return None
+        staged = os.path.join(staging, *rel)
+        if kind(staged) == "folder":
+            if on_card != "folder":
+                return "/".join(rel), on_card
+            for name in os.listdir(staged):
+                found = walk(rel + (name,))
+                if found:
+                    return found
+            return None
+        return ("/".join(rel), on_card) if on_card == "folder" else None
+
+    for name in os.listdir(staging):
+        found = walk((name,))
+        if found:
+            return found
+    return None
+
+
+def device_of(path: str) -> int:
+    return os.stat(path).st_dev
+
+
+def folder_on_another_device(staging: str, target_root: str) -> Optional[str]:
+    """The card folder the move would write into that is on another device than the staging folder, or None.
+
+    The move renames, and a rename cannot cross devices. On an SD card everything is one device; a folder
+    of another drive or file system mounted into the install folder is not, and would stop the move
+    after the installed suite was removed. Asked, before the installed suite is touched, for every
+    staged folder whose place on the card is a folder already, and for every folder inside the code
+    folders remove_previous_code removes, which a mount would stop half way. A place that cannot be
+    read raises. A mount of the same device (a bind mount) is not told apart.
+    """
+    device = device_of(staging)
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    def found(place: str) -> str:
+        return os.path.relpath(place, target_root).replace(os.sep, "/")
+
+    for folder, subfolders, _files in os.walk(staging, onerror=fail):
+        rel = os.path.relpath(folder, staging)
+        if rel == os.curdir:
+            place = target_root  # the install folder itself, also when it is reached by a link
+        else:
+            place = os.path.join(target_root, rel)
+            try:
+                st = os.lstat(place)
+            except FileNotFoundError:
+                subfolders[:] = []  # moved whole, inside the staging folder's device
+                continue
+            if not S_ISDIR(st.st_mode):
+                subfolders[:] = []
+                continue
+        if device_of(place) != device:
+            return found(place)
+    for parts in REMOVED_CODE_FOLDERS:
+        removed = os.path.join(target_root, *parts)
+        if os.path.isdir(removed) and not os.path.islink(removed):
+            for folder, _subfolders, _files in os.walk(removed, onerror=fail):
+                if device_of(folder) != device:
+                    return found(folder)
+    return None
+
+
+def entry_that_is_the_staging_folder(staging: str, target_root: str) -> Optional[str]:
+    """The staged top-level entry whose place on the card is the staging folder itself, or None.
+
+    Asked by path, the way the move will resolve it: an empty marker with a random name is put into
+    the staging folder, and an entry whose place on the card shows that marker inside it leads into
+    the staging folder, whatever the alias (case, a trailing dot, a short 8.3 name, a link).
+    """
+    marker_name = "~" + os.urandom(4).hex()
+    marker = os.path.join(staging, marker_name)
+    open(marker, "x").close()
+    try:
+        for name in os.listdir(staging):
+            if name == marker_name:
+                continue
+            try:
+                os.lstat(os.path.join(target_root, name, marker_name))
+            except (FileNotFoundError, NotADirectoryError):
+                continue  # an ordinary place: it does not lead into the staging folder
+            return name  # any other error raises: an unchecked entry must not reach the swap
+        return None
+    finally:
+        os.remove(marker)
+
+
+def move_staged_into_place(staging: str, target_root: str) -> None:
+    """Moves the staged package from its staging folder to its place on the card.
+
+    Renames on one volume, so no file data is written: a folder the card does not have yet moves
+    whole, a file replaces the card's file of that name. The staging folder is removed afterwards.
+    """
+    def move(src: str, dst: str) -> None:
+        if os.path.isdir(src):
+            if not os.path.lexists(dst):
+                os.rename(src, dst)
+                return
+            os.makedirs(dst, exist_ok=True)
+            for name in os.listdir(src):
+                move(os.path.join(src, name), os.path.join(dst, name))
+        else:
+            os.replace(src, dst)
+
+    for name in os.listdir(staging):
+        move(os.path.join(staging, name), os.path.join(target_root, name))
+    shutil.rmtree(staging, ignore_errors=True)
 
 
 def release_install_asset(release: Dict, language: Optional[str] = None) -> Optional[Dict]:
@@ -1005,6 +1391,17 @@ class RFSuiteUpdaterApp:
         self.include_prereleases = tk.BooleanVar(value=True)
         self.local_zip_path = tk.StringVar()
         self.is_local_mode = tk.BooleanVar(value=False)
+        self.install_phase = None  # set while an install runs, see _run_installer_worker
+        self.install_temp_dir = None
+        # Held by _on_close while it asks, and by the worker when it starts to replace the suite.
+        self.install_gate = threading.Lock()
+        self.install_closing = False
+        self.close_question_open = False
+
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        if sys.platform == "darwin":
+            # Quit from the app or Dock menu calls exit directly unless this command is defined.
+            self.root.createcommand("tk::mac::Quit", self._on_close)
 
         self._configure_styles()
         self._build_ui()
@@ -1584,6 +1981,8 @@ class RFSuiteUpdaterApp:
                 self.selected_language.set(available_langs[0])
 
     def start_install_async(self):
+        if self.install_phase:  # one install at a time, until its result has been shown
+            return
         target_root = self.selected_drive.get().strip()
         if not target_root or not os.path.exists(target_root):
             messagebox.showerror("Error", "Please select a valid Radio SD Card target folder.")
@@ -1638,20 +2037,83 @@ class RFSuiteUpdaterApp:
         self.install_btn.configure(state="disabled")
         self.progress_bar.start(10)
         self.set_status("Installation in progress...")
+        self.install_phase = "preparing"  # already now, so closing before the worker starts also asks
 
-        threading.Thread(
-            target=self._run_installer_worker,
-            args=(target_root, download_url, zip_path, is_branch, selected_lang),
-            daemon=True
-        ).start()
+        try:
+            threading.Thread(
+                target=self._run_installer_worker,
+                args=(target_root, download_url, zip_path, is_branch, selected_lang),
+                daemon=True
+            ).start()
+        except RuntimeError as e:  # no thread for the install: nothing was touched, say so and allow a retry
+            message = f"{e}\n\n{CARD_UNCHANGED}"
+            self.log(f"❌ Error during installation: {e}")
+            self._install_finished(lambda: messagebox.showerror("Installation Failed", message))
+
+    def _on_close(self):
+        """Closes the window; while an install runs, only after the pilot confirms.
+
+        While the question is open the worker cannot start to replace the suite, so the answer is
+        given on what the card holds; a confirmed close stops the worker before that point. The
+        worker is a daemon thread and may end with the window before its own cleanup, so the
+        temporary download folder is removed here while the install has not yet reached the card's
+        suite. A staging folder on the card is removed by the next install.
+        """
+        if self.close_question_open:  # a second close request while the question is open
+            return
+        self.close_question_open = True
+        try:
+            with self.install_gate:
+                phase = self.install_phase
+                if phase and not self._confirm_close_during_install(phase):
+                    return
+                self.install_closing = bool(phase)
+        finally:
+            self.close_question_open = False
+        # Only while preparing: from "replacing" on the worker still needs the staged files, and
+        # without them it would take the new suite's entries for ones the package does not carry.
+        if phase == "preparing" and self.install_temp_dir:
+            shutil.rmtree(self.install_temp_dir, ignore_errors=True)
+        self.root.destroy()
+
+    def _confirm_close_during_install(self, phase: str) -> bool:
+        if phase == "replacing":
+            text = ("The install is replacing the suite on the card right now. If you close the "
+                    "window, the suite on the card may be left incomplete and may not start.")
+        elif phase == "finishing":
+            text = "The install is almost done. The new suite is already complete on the card."
+        else:
+            text = ("An install is running. If you close the window now, it stops and the suite "
+                    "on the card stays as it was.")
+        self.log(f"Close requested during the install ({phase}).")
+        if not messagebox.askyesno("Install in progress", f"{text}\n\nClose anyway?",
+                                   icon="warning", default="no"):
+            self.log("Close cancelled; the install continues.")
+            return False
+        self.log("Closing during the install.")
+        return True
 
     def _run_installer_worker(self, target_root: str, download_url: Optional[str], local_zip_path: Optional[str], is_branch: bool, language: str):
         import tempfile
         temp_dir = None
+        card_lock = None
+        staging = None
+        stage_out_dir = None
+        copying_to_card = False  # the full-card advice is for a failure of this copy only
+        show_result = None
+        # What a failure, or closing the window, means for the card (read by _on_close):
+        # "preparing" leaves the installed suite as it was, "replacing" leaves it incomplete,
+        # "finishing" has the new suite complete on the card.
+        self.install_phase = "preparing"
+        self.install_temp_dir = None
 
         try:
+            # First: a second updater on this PC must not touch a card another one is installing onto.
+            card_lock = acquire_card_lock(target_root, self.log)
+
             # Inside the try, so that a failure to create it reaches the pilot like any other.
             temp_dir = tempfile.mkdtemp(prefix="rfsuite_updater_")
+            self.install_temp_dir = temp_dir
 
             # Step 1: Obtain ZIP
             if download_url:
@@ -1707,22 +2169,33 @@ class RFSuiteUpdaterApp:
             else:
                 raise RuntimeError("Invalid package structure: Neither 'src' source tree nor 'SCRIPTS' folder found.")
 
-            # Step 5: Clean old core directory to avoid orphan files
             self.set_status("Deploying files to radio SD card...")
             # First, so that a failure here stops the install before anything on the card is touched.
             drop_packaged_data(stage_out_dir, self.log)
-            remove_previous_code(target_root, self.log)
 
-            # Step 6: Copy new files to target
-            self.log(f"Copying files to target: {target_root}")
-            for item in os.listdir(stage_out_dir):
-                src_item = os.path.join(stage_out_dir, item)
-                dst_item = os.path.join(target_root, item)
-                if os.path.isdir(src_item):
-                    self._merge_copy_tree(src_item, dst_item)
-                else:
-                    os.makedirs(os.path.dirname(dst_item), exist_ok=True)
-                    shutil.copy2(src_item, dst_item)
+            # Step 5: Copy the package onto the card beside the installed suite, which stays complete.
+            self.log(f"Copying files to the card: {target_root}")
+            mounted = stale_staging_on_another_device(target_root)
+            if mounted is not None:  # refused before `staging` is set, so the cleanup leaves it alone
+                raise ValueError(f"The folder '{mounted}', left by an earlier install, is on another drive or "
+                                 "file system, mounted into the install folder. The installer would delete it. "
+                                 "Unmount or remove it, then install again.")
+            staging = os.path.join(target_root, CARD_STAGING_FOLDER)  # known before the copy, for the cleanup
+            copying_to_card = True
+            stage_on_card(stage_out_dir, target_root, self._merge_copy_tree, self.log)
+            copying_to_card = False
+
+            # Step 6: Replace the installed suite's code with the staged package. Renames only, so
+            # the time the card holds an incomplete suite is short. Not while a close question is
+            # open, and not at all once the pilot has closed the window.
+            with self.install_gate:
+                if self.install_closing:
+                    raise InstallClosed()
+                self.install_phase = "replacing"
+            remove_previous_code(target_root, self.log)
+            self.log("Moving the new files into place...")
+            move_staged_into_place(staging, target_root)
+            self.install_phase = "finishing"
 
             # Last, so that an install that fails earlier leaves the previous suite's scripts and widgets.
             remove_entries_not_in(target_root, stage_out_dir, self.log)
@@ -1730,19 +2203,48 @@ class RFSuiteUpdaterApp:
             self.log("✅ Installation completed successfully!")
             self.set_status("Installation complete! ✅")
             self.root.after(0, lambda: self._check_installed_version(target_root))
-            self.root.after(0, lambda: messagebox.showinfo("Success", f"Rotorflight Lua EdgeTX Suite ({language}) was successfully installed!"))
+            show_result = lambda: messagebox.showinfo("Success", f"Rotorflight Lua EdgeTX Suite ({language}) was successfully installed!")
 
         except Exception as e:
+            if self.install_closing:
+                return  # the window is gone and has nothing to show; the cleanup below still runs
             # Bound now: Python deletes `e` when this block ends, before the dialog callback runs.
             message = str(e) or type(e).__name__
             self.log(f"❌ Error during installation: {message}")
             self.set_status(f"Installation failed: {message}", is_error=True)
-            self.root.after(0, lambda: messagebox.showerror("Installation Failed", message))
+            card_state = None if isinstance(e, (CardBusy, CardLockUnavailable)) else {
+                "preparing": CARD_UNCHANGED, "replacing": CARD_INCOMPLETE,
+                "finishing": CARD_NEW_COMPLETE}.get(self.install_phase)
+            if card_state:
+                self.log(card_state)
+                message = f"{message}\n\n{card_state}"
+            if copying_to_card and self.install_phase == "preparing" and is_disk_full(e):
+                try:
+                    message = f"{message}\n\n{card_space_message(stage_out_dir, target_root, self.log)}"
+                except Exception as space_error:  # a help only: it must not hide the cause
+                    self.log(f"Could not work out the space this package needs: {space_error}")
+            show_result = lambda: messagebox.showerror("Installation Failed", message)
         finally:
+            # A pulled card cannot be cleaned up; that must not replace the cause the pilot is shown.
+            if staging:
+                shutil.rmtree(staging, ignore_errors=True)
             if temp_dir:
                 shutil.rmtree(temp_dir, ignore_errors=True)
-            self.root.after(0, self.progress_bar.stop)
-            self.root.after(0, lambda: self.install_btn.configure(state="normal"))
+            release_card_lock(card_lock)
+            if not self.install_closing:  # a closed window has no Tk loop left to show anything
+                self.root.after(0, lambda: self._install_finished(show_result))
+
+    def _install_finished(self, show_result):
+        """On the Tk thread: shows the install's result, and only then ends the install, so that
+        closing the window still asks, and no other install starts, until the pilot has seen it."""
+        self.progress_bar.stop()
+        try:
+            if show_result:
+                show_result()
+        finally:
+            self.install_phase = None
+            self.install_temp_dir = None
+            self.install_btn.configure(state="normal")
 
     def _package_source_tree(self, repo_root: str, stage_out: str, lang: str):
         """Stages raw source code from a branch archive into EdgeTX structure with translation inlining."""

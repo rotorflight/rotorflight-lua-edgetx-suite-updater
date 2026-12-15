@@ -8,6 +8,7 @@ import importlib.util
 import os
 import shutil
 import tempfile
+import threading
 import types
 import unittest
 import zipfile
@@ -18,6 +19,17 @@ UPDATER_PATH = os.path.join(HERE, "..", "src", "updater.py")
 _spec = importlib.util.spec_from_file_location("updater", UPDATER_PATH)
 updater = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(updater)
+
+
+def setUpModule():
+    # Installs take a per-card lock; keep the lock files out of the system's temporary folder.
+    global _LOCK_DIR
+    _LOCK_DIR = tempfile.mkdtemp()
+    updater.CARD_LOCK_DIR = _LOCK_DIR
+
+
+def tearDownModule():
+    shutil.rmtree(_LOCK_DIR, ignore_errors=True)
 
 
 class Dialogs:
@@ -52,6 +64,8 @@ class InstallFailureDialogTests(unittest.TestCase):
         queued = []
         state = {"button": "disabled", "bar": "running"}
         host = types.SimpleNamespace(
+            install_gate=threading.Lock(),
+            install_closing=False,
             log=lambda _message: None,
             set_status=lambda _text, is_error=False: None,
             root=types.SimpleNamespace(after=lambda _ms, fn=None: queued.append(fn)),
@@ -60,6 +74,7 @@ class InstallFailureDialogTests(unittest.TestCase):
             _check_installed_version=lambda _root: None,
         )
         host._merge_copy_tree = types.MethodType(updater.RFSuiteUpdaterApp._merge_copy_tree, host)
+        host._install_finished = types.MethodType(updater.RFSuiteUpdaterApp._install_finished, host)
         updater.RFSuiteUpdaterApp._run_installer_worker(host, self.card, None, package, False, "en")
         for callback in queued:
             callback()  # a callback that raises fails the test, as it would lose the dialog
@@ -95,7 +110,8 @@ class InstallFailureDialogTests(unittest.TestCase):
         self.replace(tempfile, "mkdtemp", refuse)
         state = self.run_install(self.package(["SCRIPTS/TOOLS/rfsuite.lua"]))
         self.assertEqual(self.dialogs.shown,
-                         [("error", "Installation Failed", "no space for a temporary folder")])
+                         [("error", "Installation Failed",
+                           "no space for a temporary folder\n\n" + updater.CARD_UNCHANGED)])
         self.assertEqual(state, {"button": "normal", "bar": "stopped"})
 
     def test_an_error_without_text_still_names_itself(self):
@@ -104,7 +120,7 @@ class InstallFailureDialogTests(unittest.TestCase):
 
         self.replace(tempfile, "mkdtemp", refuse)
         self.run_install(self.package(["SCRIPTS/TOOLS/rfsuite.lua"]))
-        self.assertEqual(self.dialogs.shown, [("error", "Installation Failed", "MemoryError")])
+        self.assertEqual(self.dialogs.shown, [("error", "Installation Failed", "MemoryError\n\n" + updater.CARD_UNCHANGED)])
 
     def test_a_successful_install_shows_the_success_dialog(self):
         self.run_install(self.package(["SCRIPTS/TOOLS/rfsuite.lua", "SCRIPTS/RFSUITE/core/main.lua"]))

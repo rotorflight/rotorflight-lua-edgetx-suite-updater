@@ -36,7 +36,8 @@ def make_card(path):
 
 class ScanLinuxMountsTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        # Resolved, as /proc/mounts names a share: on macOS the temporary folder is reached through a link.
+        self.tmp = os.path.realpath(tempfile.mkdtemp())
         self.media = os.path.join(self.tmp, "media")
         self.mnt = os.path.join(self.tmp, "mnt")
         os.makedirs(self.media)
